@@ -1,0 +1,10 @@
+/// Lists who is on the session bus: `make example`, on Linux.
+Package {
+    name: "example"
+    src: "."
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [
+        Dep { name: "dbus" }
+        Dep { name: "dbus.io", caps: [.Clock, .Env, .Net] }
+    ]
+}

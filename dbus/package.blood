@@ -1,0 +1,9 @@
+/// `dbus`: the client side of D-Bus, the message bus of Linux desktops. It holds the wire format, the
+/// handshake and the state of a connection, and does no I/O.
+Package {
+    name: "dbus"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

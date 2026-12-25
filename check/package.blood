@@ -1,0 +1,10 @@
+/// A service for `check/bus.sh`, which lets the programs of others call it over a real bus.
+Package {
+    name: "check"
+    src: "."
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [
+        Dep { name: "dbus" }
+        Dep { name: "dbus.io", caps: [.Clock, .Env, .Net] }
+    ]
+}

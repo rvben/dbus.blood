@@ -1,0 +1,137 @@
+/// `dbus.io`: a connection of `dbus` over a socket of Blood's standard library.
+///
+/// The standard library cannot pass descriptors or open abstract sockets, so neither can this.
+namespace dbus.io
+
+@derive(Eq, Show)
+pub enum BusError {
+    /// There is no bus, or it does not want us.
+    NoBus { why: str }
+    /// The answer to a call was an error, did not come in time, or cannot come any more.
+    Refused { name: str, text: str }
+}
+
+pub struct Bus {
+    socket: std.os.Fd
+    poller: std.sys.Poller
+    pub link: dbus.Connection
+}
+
+/// Our own user number, which the bus compares with what the kernel says.
+priv fn own_uid() -> u32 needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let (one, other) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move one)
+    defer std.sys.Net.close_quiet(move other)
+    std.sys.Unix.peer(one)?.uid()
+}
+
+/// Connects to the bus of the user's session.
+pub fn Bus.session() -> Bus needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { BusError, std.sys.IoError } {
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .Some(address) { return Bus.open(address)? }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(folder) { return Bus.open("unix:path=$folder/bus")? }
+    fail BusError.NoBus { why: "the environment does not say where the session bus is" }
+}
+
+/// Connects to the bus of the whole system.
+pub fn Bus.system() -> Bus needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { BusError, std.sys.IoError } {
+    if std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") is .Some(address) { return Bus.open(address)? }
+    Bus.open("unix:path=/var/run/dbus/system_bus_socket")?
+}
+
+/// Connects to the first of `addresses` where something listens, and waits until the bus has given
+/// us a name.
+pub fn Bus.open(addresses: str) -> Bus needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { BusError, std.sys.IoError } {
+    let uid = own_uid()?
+    let why = "no address in '$addresses' can be used"
+    for place in dbus.socket_names(addresses) {
+        if place.abstract { continue }
+        let path = std.text.from_utf8_slice(place.name) ?? ""
+        let socket = std.sys.Unix.connect(path) catch {
+            std.sys.IoError { .. } => {
+                why = "nothing listens at $path"
+                continue
+            }
+        }
+        let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move socket); fail e } }
+        let bus = Bus { socket, poller, link: dbus.Connection.new(uid, std.sys.Clock.now()) }
+        errdefer bus.close()
+        std.sys.Poll.register_fd(mut bus.poller, bus.socket.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        loop {
+            if bus.link.is_ready() { return bus }
+            if bus.link.next_event() is .Some(.Closed { why: reason }) { fail BusError.NoBus { why: reason.clone() } }
+            bus.step(.None)?
+        }
+    }
+    fail BusError.NoBus { why }
+}
+
+/// Writes what is due, waits for the bus until `until` at most, and reads what has come. The
+/// connection itself also wants to wake up, to give up on calls without an answer. The events are in
+/// `link` afterwards.
+pub fn Bus.step(mut b: Bus, until: Option<u64>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    b.flush()?
+    let now = std.sys.Clock.now()
+    let first: Option<u64> = match (until, b.link.deadline()) {
+        (.Some(a), .Some(d)) => .Some(std.num.min(a, d)),
+        (.Some(a), .None) => .Some(a),
+        (.None, other) => other,
+    }
+    let wait: Option<u64> = if first is .Some(at) { .Some(at.saturating_sub(now)) } else { .None }
+    let ready: Vec<std.sys.PollEvent> = []
+    if !b.link.is_closed() && std.sys.Poll.wait(mut b.poller, mut ready, wait)? > 0 {
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(b.socket, mut bytes, 65536)? == 0 {
+            b.link.close("the bus closed the connection")
+        } else {
+            b.link.receive(bytes.view_of(), [], std.sys.Clock.now())
+        }
+    }
+    b.link.tick(std.sys.Clock.now())
+    b.flush()?
+}
+
+/// Writes what is due, without waiting for anything from the bus. `next_event`, `call` and `close` do
+/// this too.
+pub fn Bus.flush(mut b: Bus) needs { std.sys.Net } fails { std.sys.IoError } {
+    for chunk in b.link.take_output() { std.sys.Net.send(b.socket, chunk.bytes)? }
+}
+
+/// Sends a call and waits for its answer. Other events stay for `next_event`; when many come in the
+/// meantime, see `Event.Overflow`. A call that wants no answer goes with `link.send` instead.
+///
+/// Who can answer a call of a well-known name is described at `Connection.call`.
+pub fn Bus.call(mut b: Bus, move message: dbus.Message) -> dbus.Message needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { BusError, dbus.Error, std.sys.IoError } {
+    if message.flags & dbus.NO_REPLY_EXPECTED != 0 { fail dbus.Error.Malformed { what: "a call that wants no answer" } }
+    let wanted = b.link.call(message, std.sys.Clock.now(), dbus.CALL_TIMEOUT)?
+    loop {
+        match b.link.take_answer(wanted) {
+            .Some(.Reply { message: answer, .. }) => return answer.clone(),
+            .Some(.Failed { name, text, .. }) => fail BusError.Refused { name: name.clone(), text: text.clone() },
+            _ => {}
+        }
+        // Closing the connection has already failed the call.
+        b.step(.None)?
+    }
+}
+
+/// The next event, or none when `until` is reached first or the connection has ended. With an `until`
+/// that has passed, this still reads what the bus has sent.
+pub fn Bus.next_event(mut b: Bus, until: Option<u64>) -> Option<dbus.Event> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    b.flush()?
+    loop (last = false) {
+        let found = b.link.next_event()
+        if found is .Some(_) || last || b.link.is_closed() { break found }
+        let late = until is .Some(at) && std.sys.Clock.now() >= at
+        b.step(until)?
+        continue(late)
+    }
+}
+
+/// Writes what is due and ends the connection.
+pub fn Bus.close(move b: Bus) needs { std.sys.Net, std.sys.Poll } {
+    // When the bus is gone, nobody can take it any more.
+    b.flush() ?? ()
+    let Bus { socket, poller, .. } = b
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move socket)
+}

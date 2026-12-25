@@ -1,0 +1,57 @@
+/// Server addresses (chapter "Server Addresses" of the specification), as far as they name a local
+/// socket.
+namespace dbus
+
+pub struct SocketName {
+    /// The path, or the name in the abstract namespace of Linux, as bytes.
+    pub name: Vec<u8>
+    pub abstract: bool
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// A value with its `%` escapes undone.
+priv fn unescaped(text: str) -> Option<Vec<u8>> {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    loop (i: u64 = 0) {
+        if i >= bytes.len() { break .Some(out) }
+        if bytes[i] != '%' {
+            out.push(bytes[i])
+            continue(i + 1)
+        }
+        if i + 2 >= bytes.len() { break .None }
+        let .Some(high) = hex(bytes[i + 1]) else { break .None }
+        let .Some(low) = hex(bytes[i + 2]) else { break .None }
+        out.push(high * 16 + low)
+        continue(i + 3)
+    }
+}
+
+/// The local sockets of a list of addresses such as `unix:path=/run/user/1000/bus`, in the order in
+/// which to try them. Other transports are left out.
+pub fn socket_names(addresses: str) -> Vec<SocketName> {
+    let out: Vec<SocketName> = []
+    for one in addresses.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let options: str = one[5..one.len()].clone()
+        for option in options.split(",") {
+            let abstract = option.starts_with("abstract=")
+            if !abstract && !option.starts_with("path=") { continue }
+            let from: u64 = if abstract { 9 } else { 5 }
+            let text: str = option[from..option.len()].clone()
+            if unescaped(text) is .Some(name) {
+                if name.len() > 0 {
+                    out.push(SocketName { name: name.clone(), abstract })
+                    break
+                }
+            }
+        }
+    }
+    out
+}

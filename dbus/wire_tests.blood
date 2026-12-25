@@ -1,0 +1,300 @@
+namespace dbus
+
+/// Text that D-Bus can carry.
+fn plain(mut t: std.Tape, max: u64) -> str {
+    let s = t.utf8(max)
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) {
+        if c != 0 { out.push(c) }
+    }
+    std.text.from_utf8_slice(out) ?? "text"
+}
+
+fn basic(mut t: std.Tape) -> Value {
+    let pick = t.draw<u8>() % 13
+    if pick == 0 { return Value.Byte(t.draw<u8>()) }
+    if pick == 1 { return Value.Bool(t.draw<bool>()) }
+    if pick == 2 { return Value.Int16(t.draw<i16>()) }
+    if pick == 3 { return Value.Uint16(t.draw<u16>()) }
+    if pick == 4 { return Value.Int32(t.draw<i32>()) }
+    if pick == 5 { return Value.Uint32(t.draw<u32>()) }
+    if pick == 6 { return Value.Int64(t.draw<i64>()) }
+    if pick == 7 { return Value.Uint64(t.draw<u64>()) }
+    if pick == 8 { return Value.Double(t.draw<u64>()) }
+    if pick == 9 { return Value.string(plain(mut t, 12)) }
+    if pick == 10 { return Value.object_path("/a/b_2") }
+    if pick == 11 { return Value.Signature("a{s(iv)}") }
+    Value.Bytes(t.bytes(20))
+}
+
+fn any_value(mut t: std.Tape, depth: u64) -> Value {
+    let pick = t.draw<u8>() % 8
+    if depth >= 4 || pick < 3 { return basic(mut t) }
+    if pick == 3 { return Value.variant(any_value(mut t, depth + 1)) }
+    if pick == 4 {
+        let fields: Vec<Value> = [any_value(mut t, depth + 1)]
+        if t.draw<bool>() { fields.push(any_value(mut t, depth + 1)) }
+        return Value.Struct(fields)
+    }
+    if pick == 5 {
+        let items: Vec<Value> = []
+        for _ in 0..(t.draw<u8>() % 3) {
+            items.push(Value.entry(Value.string(plain(mut t, 6)), Value.variant(any_value(mut t, depth + 1))))
+        }
+        return Value.array("{sv}", items)
+    }
+    // An array of copies of one value, which all have the same type.
+    let first = any_value(mut t, depth + 1)
+    let element = first.signature()
+    if element == "y" { return Value.Bytes(t.bytes(9)) }
+    let items: Vec<Value> = []
+    for _ in 0..(t.draw<u8>() % 3) { items.push(first.clone()) }
+    Value.array(element, items)
+}
+
+fn bytes_of(v: Value) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    put(mut out, v, 0)?
+    out
+}
+
+/// The value that the bytes of type `signature` hold, read in little endian.
+fn read_le(bytes: [u8], signature: str) -> Value fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    take(mut r, false, std.bytes.of_str(signature), 0, 0)?
+}
+
+fn refused(bytes: [u8], signature: str) -> bool {
+    let no = try {
+        let _ = read_le(bytes, signature)?
+        false
+    } catch { Error.Malformed { .. } | Error.TooBig { .. } | Error.Closed => true }
+    no
+}
+
+test "signatures are complete types within the limits" {
+    for good in ["", "y", "ii", "a{sv}", "a(oa{sv})", "aaai", "(ii(s))", "a{ya{ua(h)}}", "v"] {
+        assert valid_signature(good)
+    }
+    for bad in ["a", "(", "()", "(i", "i)", "{sv}", "a{vs}", "a{s}", "a{sii}", "z", "r", "e", "a{", "aa"] {
+        assert !valid_signature(bad)
+    }
+    assert single_type("a{sv}")
+    assert !single_type("ii")
+    assert !single_type("")
+}
+
+test "no more than 32 arrays or structs are nested" {
+    let arrays = ""
+    for _ in 0..32u64 { arrays.push("a") }
+    assert valid_signature("${arrays}y")
+    assert !valid_signature("a${arrays}y")
+    let open = ""
+    let close = ""
+    for _ in 0..32u64 {
+        open.push("(")
+        close.push(")")
+    }
+    assert valid_signature("${open}y$close")
+    assert !valid_signature("(${open}y$close)")
+}
+
+test "names and paths have the forms of the specification" {
+    assert valid_path("/") && valid_path("/org/freedesktop/DBus") && valid_path("/a_1/_2")
+    assert !valid_path("") && !valid_path("a") && !valid_path("/a/") && !valid_path("//a") && !valid_path("/a-b")
+    assert valid_interface("org.freedesktop.DBus") && valid_interface("a._1")
+    assert !valid_interface("org") && !valid_interface("org.1a") && !valid_interface("org..a") && !valid_interface("org.a-b")
+    assert valid_member("Get_2") && !valid_member("2Get") && !valid_member("a.b") && !valid_member("")
+    assert valid_bus_name(":1.42") && valid_bus_name("org.a-b.C") && !valid_bus_name("org.1a") && !valid_bus_name(":1")
+}
+
+test "values are aligned from the start of the message" {
+    let v = Value.Struct([Value.Byte(7), Value.Uint64(1), Value.Int16(-2), Value.string("hi"), Value.Bool(true)])
+    let bytes = bytes_of(v)?
+    let expected: Vec<u8> = [
+        7, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        254, 255, 0, 0,
+        2, 0, 0, 0, 104, 105, 0, 0,
+        1, 0, 0, 0,
+    ]
+    assert bytes == expected
+}
+
+test "an empty array is padded to its element all the same" {
+    let none: Vec<Value> = []
+    let bytes = bytes_of(Value.array("t", none))?
+    let expected: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert bytes == expected
+    // The length of an array does not count the padding before its first element.
+    let one: Vec<Value> = [Value.Uint64(5)]
+    let filled = bytes_of(Value.array("t", one))?
+    assert filled.len() == 16
+    assert filled[0] == 8
+}
+
+test "what breaks the rules is not written" {
+    for v in [
+        Value.string("a\u{0}b"),
+        Value.object_path("nope"),
+        Value.Signature("a"),
+        Value.Struct([]),
+        Value.entry(Value.string("a"), Value.Byte(1)),
+        Value.array("y", [Value.Uint32(1)]),
+        Value.array("ii", []),
+    ] {
+        let failed = try {
+            let _ = bytes_of(v)?
+            false
+        } catch { Error.Malformed { .. } | Error.TooBig { .. } | Error.Closed => true }
+        assert failed
+    }
+}
+
+test "malformed bytes are refused" {
+    // A boolean that is neither 0 nor 1.
+    let two: Vec<u8> = [2, 0, 0, 0]
+    assert refused(two, "b")
+    // Text without its zero, with a zero inside, and text that is not UTF-8.
+    let open: Vec<u8> = [1, 0, 0, 0, 97, 97]
+    assert refused(open, "s")
+    let inner: Vec<u8> = [1, 0, 0, 0, 0, 0]
+    assert refused(inner, "s")
+    let latin: Vec<u8> = [1, 0, 0, 0, 255, 0]
+    assert refused(latin, "s")
+    // Padding that is not zero.
+    let dirty: Vec<u8> = [1, 9, 9, 9, 2, 0, 0, 0]
+    assert refused(dirty, "(yu)")
+    // An array whose length ends in the middle of an element, or past the end.
+    let cut: Vec<u8> = [6, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]
+    assert refused(cut, "au")
+    let long: Vec<u8> = [255, 255, 255, 3, 1, 0, 0, 0]
+    assert refused(long, "au")
+    // A variant that holds two types.
+    let pair: Vec<u8> = [2, 121, 121, 0, 1, 2]
+    assert refused(pair, "v")
+}
+
+test "variants cannot be nested without end" {
+    let bytes: Vec<u8> = []
+    for _ in 0..200u64 { bytes.push_bytes([1u8, 118, 0]) }
+    assert refused(bytes, "v")
+}
+
+test "what is written is read back" (seed: u64, mut t: std.Tape) {
+    let v = any_value(mut t, 0)
+    let bytes = bytes_of(v)?
+    let again = read_le(bytes, v.signature())?
+    assert bytes_of(again)? == bytes
+    assert again.signature() == v.signature()
+}
+
+test "arbitrary bytes never trap the reader" (seed: u64, mut t: std.Tape) {
+    let signature = any_value(mut t, 0).signature()
+    assert single_type(signature)
+    let bytes = t.bytes(200)
+    let r = std.bytes.Reader.new(bytes)
+    let ok = try {
+        let v = take(mut r, t.draw<bool>(), std.bytes.of_str(signature), 0, 0)?
+        v.signature() == signature
+    } catch { Error.Malformed { .. } | Error.TooBig { .. } | Error.Closed => true }
+    assert ok
+}
+
+fn sample() -> Message {
+    let m = method_call("org.example.Peer", "/org/example", "org.example.Iface", "Do", [Value.string("x"), Value.Uint32(9)])
+    m.serial = 7
+    m
+}
+
+test "a message is read back as it was" {
+    let m = sample()
+    let bytes = m.encode()?
+    assert frame_length(bytes)? == .Some(bytes.len())
+    let got = decode(bytes)?
+    assert got.message.kind == .Call
+    assert got.message.serial == 7
+    assert got.message.destination == "org.example.Peer"
+    assert got.message.path == "/org/example"
+    assert got.message.interface == "org.example.Iface"
+    assert got.message.member == "Do"
+    assert got.message.body.len() == 2
+    assert got.message.body[1].as_u64() == .Some(9)
+    assert got.unix_fds == 0
+}
+
+test "a message in big endian is read" {
+    // A method return to serial 1 with serial 2 and the body `u` 0x01020304.
+    let bytes: Vec<u8> = [
+        66, 2, 1, 1, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 15,
+        5, 1, 117, 0, 0, 0, 0, 1,
+        8, 1, 103, 0, 1, 117, 0, 0,
+        1, 2, 3, 4,
+    ]
+    let got = decode(bytes)?
+    assert got.message.kind == .Return
+    assert got.message.reply_serial == 1
+    assert got.message.serial == 2
+    assert got.message.body[0].as_u64() == .Some(16909060)
+}
+
+test "a message with a wrong header is refused" {
+    let m = sample()
+    let good = m.encode()?
+    // Byte order, version, message type 0 and serial 0.
+    for (at, value) in [(0u64, 120u8), (3u64, 2u8), (1u64, 0u8), (8u64, 0u8)] {
+        let bytes = good.clone()
+        bytes[at] = value
+        let failed = try {
+            let _ = decode(bytes)?
+            false
+        } catch { Error.Malformed { .. } | Error.TooBig { .. } | Error.Closed => true }
+        assert failed
+    }
+}
+
+test "a call without a member is not sent" {
+    let m = method_call("org.example.Peer", "/org/example", "org.example.Iface", "", [])
+    m.serial = 1
+    let failed = try {
+        let _ = m.encode()?
+        false
+    } catch { Error.Malformed { .. } | Error.TooBig { .. } | Error.Closed => true }
+    assert failed
+}
+
+test "damaged messages never trap" (seed: u64, mut t: std.Tape) {
+    let m = sample()
+    m.body.push(any_value(mut t, 0))
+    let bytes = m.encode()?
+    for _ in 0..(1 + t.draw<u8>() % 6) {
+        let at = t.draw<u64>() % bytes.len()
+        bytes[at] = t.draw<u8>()
+    }
+    let read = try {
+        let length = frame_length(bytes)?
+        if length == .Some(bytes.len()) { let _ = decode(bytes)? }
+        true
+    } catch { Error.Malformed { .. } | Error.TooBig { .. } | Error.Closed => true }
+    assert read
+}
+
+test "a value is read as what it is and not as something else" {
+    let bytes = Value.variant(Value.Bytes([1u8, 2]))
+    assert bytes.as_items() is .None
+    let .Some(raw) = bytes.as_bytes() else { fail Error.Closed }
+    assert raw.len() == 2 && raw[1] == 2
+    let numbers = Value.variant(Value.array("n", [Value.Int16(-3)]))
+    assert numbers.as_bytes() is .None
+    let .Some(items) = numbers.as_items() else { fail Error.Closed }
+    assert items[0].as_i64() == .Some(-3)
+    assert items[0].as_i32() == .Some(-3)
+    assert items[0].as_u64() is .None
+    assert Value.Int64(-4294967297).as_i64() == .Some(-4294967297)
+    assert Value.Int64(1).as_i32() is .None
+    assert Value.Uint32(1).as_i64() is .None
+    assert Value.string("x").as_items() is .None
+    let none: Vec<Value> = []
+    let .Some(empty) = Value.array("s", none).as_items() else { fail Error.Closed }
+    assert empty.len() == 0
+}

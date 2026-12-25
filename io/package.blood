@@ -1,0 +1,10 @@
+/// `dbus.io`: a connection of `dbus` over a socket of Blood's standard library.
+Package {
+    name: "dbus.io"
+    version: "0.1.0"
+    src: "."
+    caps: [.Clock, .Env, .Net]
+    deps: [
+        Dep { name: "dbus" }
+    ]
+}

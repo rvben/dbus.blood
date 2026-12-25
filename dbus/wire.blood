@@ -1,0 +1,242 @@
+/// The marshaled form of values (chapter "Marshaling" of the specification). Values are read in both
+/// byte orders and written in little endian. Positions are counted from the start of the buffer, which
+/// is aligned on 8 in the message.
+namespace dbus
+
+priv fn pad(mut out: Vec<u8>, to: u64) {
+    loop (i: u64 = out.len()) {
+        if i % to == 0 { break }
+        out.push_byte(0)
+        continue(i + 1)
+    }
+}
+
+/// Writes `v` behind what `out` has.
+fn put(mut out: Vec<u8>, v: Value, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail .TooBig { what: "nesting" } }
+    if out.len() > MAX_MESSAGE { fail .TooBig { what: "message" } }
+    match v {
+        .Byte(x) => out.push_byte(x),
+        .Bool(x) => put_u32(mut out, if x { 1u32 } else { 0u32 }),
+        .Int16(x) => {
+            pad(mut out, 2)
+            out.push_u16_le(i16_bits(x))
+        }
+        .Uint16(x) => {
+            pad(mut out, 2)
+            out.push_u16_le(x)
+        }
+        .Int32(x) => put_u32(mut out, i32_bits(x)),
+        .Uint32(x) => put_u32(mut out, x),
+        .Int64(x) => put_u64(mut out, i64_bits(x)),
+        .Uint64(x) => put_u64(mut out, x),
+        .Double(x) => put_u64(mut out, x),
+        .Str(s) => put_string(mut out, s)?,
+        .Path(s) => {
+            if !valid_path(s) { fail .Malformed { what: "object path" } }
+            put_string(mut out, s)?
+        }
+        .Signature(s) => put_signature(mut out, s)?,
+        .Fd(index) => put_u32(mut out, index),
+        .Bytes(bytes) => {
+            if bytes.len() > MAX_ARRAY { fail .TooBig { what: "array" } }
+            put_u32(mut out, bytes.len().to_u32())
+            out.push_bytes(bytes)
+        }
+        .Array { element, items } => put_array(mut out, element, items, depth)?,
+        .Struct(fields) => {
+            if fields.len() == 0 { fail .Malformed { what: "empty struct" } }
+            pad(mut out, 8)
+            for f in fields { put(mut out, f, depth + 1)? }
+        }
+        .Entry { .. } => fail .Malformed { what: "dictionary entry outside an array" },
+        .Variant(inner) => {
+            let sig = Value.signature(Box.view(inner))
+            if !single_type(sig) { fail .Malformed { what: "variant" } }
+            put_signature(mut out, sig)?
+            put(mut out, Box.view(inner), depth + 1)?
+        }
+    }
+}
+
+priv fn put_array(mut out: Vec<u8>, element: str, items: Vec<Value>, depth: u64) fails { Error } {
+    // The element is checked behind an `a`, where a dictionary entry is allowed.
+    let whole = "a$element"
+    if !single_type(whole) { fail .Malformed { what: "array element type" } }
+    put_u32(mut out, 0u32)
+    let length_at = out.len() - 4
+    pad(mut out, alignment(element.byte(0)))
+    let start = out.len()
+    for item in items {
+        if item is .Entry { key, value } {
+            if Value.signature(item) != element { fail .Malformed { what: "array item type" } }
+            if depth + 1 > MAX_DEPTH { fail .TooBig { what: "nesting" } }
+            pad(mut out, 8)
+            put(mut out, Box.view(key), depth + 2)?
+            put(mut out, Box.view(value), depth + 2)?
+        } else {
+            if Value.signature(item) != element { fail .Malformed { what: "array item type" } }
+            put(mut out, item, depth + 1)?
+        }
+    }
+    let length = out.len() - start
+    if length > MAX_ARRAY { fail .TooBig { what: "array" } }
+    out.put_u32_le(length_at, length.to_u32())
+}
+
+priv fn put_u32(mut out: Vec<u8>, x: u32) {
+    pad(mut out, 4)
+    out.push_u32_le(x)
+}
+
+priv fn put_u64(mut out: Vec<u8>, x: u64) {
+    pad(mut out, 8)
+    out.push_u64_le(x)
+}
+
+fn put_string(mut out: Vec<u8>, s: str) fails { Error } {
+    if s.len() > MAX_ARRAY { fail .TooBig { what: "string" } }
+    let bytes = std.bytes.of_str(s)
+    for c in bytes {
+        if c == 0 { fail .Malformed { what: "zero byte in a string" } }
+    }
+    put_u32(mut out, bytes.len().to_u32())
+    out.push_bytes(bytes)
+    out.push_byte(0)
+}
+
+fn put_signature(mut out: Vec<u8>, s: str) fails { Error } {
+    if !valid_signature(s) { fail .Malformed { what: "signature" } }
+    out.push_byte(s.len().to_u8())
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+priv fn i16_bits(x: i16) -> u16 { x.to_u16() }
+priv fn i32_bits(x: i32) -> u32 { x.to_u32() }
+priv fn i64_bits(x: i64) -> u64 { x.to_u64() }
+
+fn skip_padding(mut r: std.bytes.Reader, to: u64) fails { Error } {
+    loop {
+        if r.pos() % to == 0 { break }
+        let .Some(b) = r.u8() else { fail .Malformed { what: "ends in padding" } }
+        if b != 0 { fail .Malformed { what: "padding is not zero" } }
+    }
+}
+
+priv fn take_u16(mut r: std.bytes.Reader, big: bool) -> u16 fails { Error } {
+    skip_padding(mut r, 2)?
+    let .Some(x) = (if big { r.u16_be() } else { r.u16_le() }) else { fail .Malformed { what: "ends in a number" } }
+    x
+}
+
+fn take_u32(mut r: std.bytes.Reader, big: bool) -> u32 fails { Error } {
+    skip_padding(mut r, 4)?
+    let .Some(x) = (if big { r.u32_be() } else { r.u32_le() }) else { fail .Malformed { what: "ends in a number" } }
+    x
+}
+
+priv fn take_u64(mut r: std.bytes.Reader, big: bool) -> u64 fails { Error } {
+    skip_padding(mut r, 8)?
+    let .Some(x) = (if big { r.u64_be() } else { r.u64_le() }) else { fail .Malformed { what: "ends in a number" } }
+    x
+}
+
+/// `length` bytes of text and the zero byte behind them.
+priv fn take_text(mut r: std.bytes.Reader, length: u64) -> str fails { Error } {
+    let .Some(found) = r.take(length) else { fail .Malformed { what: "ends in a string" } }
+    let bytes: Vec<u8> = found.to_vec()
+    for c in bytes {
+        if c == 0 { fail .Malformed { what: "zero byte in a string" } }
+    }
+    let .Some(end) = r.u8() else { fail .Malformed { what: "string without its zero" } }
+    if end != 0 { fail .Malformed { what: "string without its zero" } }
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail .Malformed { what: "string is not UTF-8" } }
+    text
+}
+
+fn take_signature(mut r: std.bytes.Reader) -> str fails { Error } {
+    let .Some(length) = r.u8() else { fail .Malformed { what: "ends in a signature" } }
+    let s = take_text(mut r, length.to_u64())?
+    if !valid_signature(s) { fail .Malformed { what: "signature" } }
+    s
+}
+
+/// Reads the value of the type that starts at `at` in `sig`, which is a valid signature.
+fn take(mut r: std.bytes.Reader, big: bool, sig: [u8], at: u64, depth: u64) -> Value fails { Error } {
+    if depth > MAX_DEPTH { fail .TooBig { what: "nesting" } }
+    let code = sig[at]
+    if code == 'y' {
+        let .Some(x) = r.u8() else { fail .Malformed { what: "ends in a byte" } }
+        return Value.Byte(x)
+    }
+    if code == 'b' {
+        let x = take_u32(mut r, big)?
+        if x > 1 { fail .Malformed { what: "boolean" } }
+        return Value.Bool(x == 1)
+    }
+    if code == 'n' { return Value.Int16(i16_of(take_u16(mut r, big)?)) }
+    if code == 'q' { return Value.Uint16(take_u16(mut r, big)?) }
+    if code == 'i' { return Value.Int32(i32_of(take_u32(mut r, big)?)) }
+    if code == 'u' { return Value.Uint32(take_u32(mut r, big)?) }
+    if code == 'h' { return Value.Fd(take_u32(mut r, big)?) }
+    if code == 'x' { return Value.Int64(i64_of(take_u64(mut r, big)?)) }
+    if code == 't' { return Value.Uint64(take_u64(mut r, big)?) }
+    if code == 'd' { return Value.Double(take_u64(mut r, big)?) }
+    if code == 's' {
+        let length = take_u32(mut r, big)?
+        return Value.Str(take_text(mut r, length.to_u64())?)
+    }
+    if code == 'o' {
+        let length = take_u32(mut r, big)?
+        let path = take_text(mut r, length.to_u64())?
+        if !valid_path(path) { fail .Malformed { what: "object path" } }
+        return Value.Path(path)
+    }
+    if code == 'g' { return Value.Signature(take_signature(mut r)?) }
+    if code == 'v' {
+        let inner = take_signature(mut r)?
+        if !single_type(inner) { fail .Malformed { what: "variant" } }
+        let value = take(mut r, big, std.bytes.of_str(inner), 0, depth + 1)?
+        return Value.variant(value)
+    }
+    if code == 'a' { return take_array(mut r, big, sig, at, depth)? }
+    // A struct or a dictionary entry.
+    skip_padding(mut r, 8)?
+    let fields: Vec<Value> = []
+    loop (i: u64 = at + 1) {
+        if sig[i] == ')' || sig[i] == '}' { break }
+        fields.push(take(mut r, big, sig, i, depth + 1)?)
+        let .Some(next) = type_end(sig, i, 0, 0) else { fail .Malformed { what: "signature" } }
+        continue(next)
+    }
+    if code == '(' { return Value.Struct(fields) }
+    if fields.len() != 2 { fail .Malformed { what: "dictionary entry" } }
+    Value.entry(fields[0].clone(), fields[1].clone())
+}
+
+priv fn take_array(mut r: std.bytes.Reader, big: bool, sig: [u8], at: u64, depth: u64) -> Value fails { Error } {
+    let length = take_u32(mut r, big)?.to_u64()
+    if length > MAX_ARRAY { fail .TooBig { what: "array" } }
+    skip_padding(mut r, alignment(sig[at + 1]))?
+    if length > r.remaining() { fail .Malformed { what: "array is longer than the message" } }
+    if sig[at + 1] == 'y' {
+        let .Some(bytes) = r.take(length) else { fail .Malformed { what: "ends in an array" } }
+        return Value.Bytes(bytes.to_vec())
+    }
+    // A dictionary entry is not a type by itself, so its end is found through the array.
+    let .Some(end) = type_end(sig, at, 0, 0) else { fail .Malformed { what: "signature" } }
+    let element = try { std.text.from_utf8_slice(sig[at + 1..end])? } catch { std.Malformed { .. } => fail .Malformed { what: "signature" } }
+    let items: Vec<Value> = []
+    let stop = r.pos() + length
+    loop {
+        if r.pos() >= stop { break }
+        items.push(take(mut r, big, sig, at + 1, depth + 1)?)
+    }
+    if r.pos() != stop { fail .Malformed { what: "array length" } }
+    Value.Array { element, items }
+}
+
+priv fn i16_of(x: u16) -> i16 { x.to_i16() }
+priv fn i32_of(x: u32) -> i32 { x.to_i32() }
+priv fn i64_of(x: u64) -> i64 { x.to_i64() }

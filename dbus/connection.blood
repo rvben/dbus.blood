@@ -1,0 +1,750 @@
+/// The state of a connection to a message bus. The caller sends what `take_output` returns, hands in
+/// what arrives with `receive`, takes what happened with `next_event`, and calls `tick` when
+/// `deadline` is reached. Times are nanoseconds of a clock that only goes forward.
+namespace dbus
+
+pub const BUS_NAME: str = "org.freedesktop.DBus"
+pub const BUS_PATH: str = "/org/freedesktop/DBus"
+/// How long a call waits for its answer when the caller has no reason to choose otherwise.
+pub const CALL_TIMEOUT: u64 = 25000000000
+/// Descriptors that wait for their message. A peer that sends more breaks the connection.
+priv const MAX_WAITING_FDS: u64 = 64
+/// Events that wait for `next_event`. When there are this many, signals and calls find no place, but
+/// answers still do: there is one for each call of ours.
+priv const MAX_EVENTS: u64 = 16384
+
+pub const ERROR_NO_REPLY: str = "org.freedesktop.DBus.Error.NoReply"
+pub const ERROR_DISCONNECTED: str = "org.freedesktop.DBus.Error.Disconnected"
+pub const ERROR_FAILED: str = "org.freedesktop.DBus.Error.Failed"
+pub const ERROR_INVALID_ARGS: str = "org.freedesktop.DBus.Error.InvalidArgs"
+pub const ERROR_UNKNOWN_METHOD: str = "org.freedesktop.DBus.Error.UnknownMethod"
+pub const ERROR_UNKNOWN_OBJECT: str = "org.freedesktop.DBus.Error.UnknownObject"
+pub const ERROR_UNKNOWN_INTERFACE: str = "org.freedesktop.DBus.Error.UnknownInterface"
+pub const ERROR_UNKNOWN_PROPERTY: str = "org.freedesktop.DBus.Error.UnknownProperty"
+pub const ERROR_READ_ONLY: str = "org.freedesktop.DBus.Error.PropertyReadOnly"
+pub const ERROR_NOT_SUPPORTED: str = "org.freedesktop.DBus.Error.NotSupported"
+pub const ERROR_LIMITS_EXCEEDED: str = "org.freedesktop.DBus.Error.LimitsExceeded"
+
+/// Bytes to write, with the descriptors that go with the first of them. The descriptors stay the
+/// property of whoever sent the message.
+pub struct Chunk {
+    pub bytes: Vec<u8>
+    pub fds: Vec<i32>
+}
+
+/// Descriptors in the messages of events belong to whoever takes the event.
+pub enum Event {
+    /// The bus has given us a name. Calls made before this were held back and are on their way.
+    Ready
+    /// The answer to a call.
+    Reply { serial: u32, message: Message }
+    /// A call that got an error, no answer in time, or no connection. `name` is the error name.
+    Failed { serial: u32, name: str, text: str }
+    /// A signal that at least one match asks for. `rules` has the number of each, as `add_match`
+    /// returned it.
+    Signal { rules: Vec<u32>, message: Message }
+    /// Signals are lost at this place among the events, or calls whose sender wants no answer, because
+    /// 16384 events waited to be taken. What was learned from signals can be out of date, so ask for it
+    /// again.
+    Overflow
+    /// The bus did not accept the match `rule`, so its signals will not come. The match is gone.
+    /// `name` is the error name.
+    Unmatched { rule: u32, name: str, text: str }
+    /// A call of a method of an exported object. Answer it with `reply` or `reply_error`. A call that
+    /// comes while 16384 events wait is refused.
+    Call { message: Message }
+    /// The connection is of no more use.
+    Closed { why: str }
+}
+
+priv struct Pending {
+    serial: u32
+    /// The name that was called.
+    to: str
+    deadline: u64
+    /// What the connection itself does with the answer.
+    purpose: Purpose
+}
+
+@derive(Eq)
+priv enum Purpose {
+    Caller
+    Hello
+    /// The owner of this well-known name.
+    Owner(str)
+    /// Whether the bus accepts the text of the match with this number.
+    Added { rule: u32, text: str }
+    /// Nothing: the answer is dropped.
+    Ignored
+}
+
+priv struct Rule {
+    id: u32
+    wanted: Match
+    /// The name whose owner this match tells, or empty for a match of the caller.
+    follows: str
+    /// Whether the bus has said that it accepts the match.
+    accepted: bool = false
+}
+
+/// A message that waits for the handshake.
+priv struct Held {
+    serial: u32
+    chunk: Chunk
+}
+
+priv struct Owner {
+    name: str
+    unique: str
+    /// How many matches need to know the owner.
+    users: u64
+    /// The match that tells it.
+    rule: u32
+}
+
+pub struct Connection {
+    auth: Auth
+    input: Vec<u8> = []
+    fds: Vec<i32> = []
+    output: Vec<Chunk> = []
+    held: Vec<Held> = []
+    pending: Vec<Pending> = []
+    events: Vec<Event> = []
+    rules: Vec<Rule> = []
+    owners: Vec<Owner> = []
+    objects: Vec<Object> = []
+    dropped: Vec<i32> = []
+    last_serial: u32 = 0
+    last_rule: u32 = 0
+    closed: bool = false
+    /// Our unique name, once the bus gave it.
+    pub unique: str = ""
+}
+
+/// A connection for the user with the number `uid`. The first output is ready at once. The bus
+/// refuses messages with descriptors for us.
+pub fn Connection.new(uid: u32, now: u64) -> Connection { Connection.start(uid, false, now) }
+
+/// A connection that can also pass descriptors. The caller has to hand every descriptor that arrives
+/// to `receive`: a message whose descriptors are missing ends the connection.
+pub fn Connection.with_fds(uid: u32, now: u64) -> Connection { Connection.start(uid, true, now) }
+
+priv fn Connection.start(uid: u32, wants_fds: bool, now: u64) -> Connection {
+    let (auth, hello) = Auth.new(uid, wants_fds)
+    let c = Connection { auth }
+    let none: Vec<i32> = []
+    c.output.push(Chunk { bytes: hello, fds: none })
+    let message = method_call(BUS_NAME, BUS_PATH, BUS_NAME, "Hello", [])
+    // Hello has to be the first message, so it is held before any other.
+    let _ = c.send_call(message, .Hello, now, CALL_TIMEOUT) ?? 0u32
+    c
+}
+
+pub fn Connection.is_closed(c: Connection) -> bool { c.closed }
+pub fn Connection.is_ready(c: Connection) -> bool { !c.unique.is_empty() && !c.closed }
+/// Whether descriptors can be passed. Known once the handshake is done.
+pub fn Connection.passes_fds(c: Connection) -> bool { c.auth.unix_fds }
+
+/// What has to be written, in order.
+pub fn Connection.take_output(mut c: Connection) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    std.mem.swap(mut out, mut c.output)
+    out
+}
+
+/// Descriptors that arrived and are of no use. The caller has to close them.
+pub fn Connection.take_dropped(mut c: Connection) -> Vec<i32> {
+    let out: Vec<i32> = []
+    std.mem.swap(mut out, mut c.dropped)
+    out
+}
+
+pub fn Connection.next_event(mut c: Connection) -> Option<Event> {
+    if c.events.len() == 0 { return .None }
+    let e = try { c.events.remove(0)? } catch { std.NotFound => return .None }
+    .Some(e)
+}
+
+/// Takes the `Reply` or `Failed` event of the call with the number `serial` before its turn, when it
+/// is there.
+pub fn Connection.take_answer(mut c: Connection, serial: u32) -> Option<Event> {
+    for i in 0..c.events.len() {
+        let of: Option<u32> = match c.events[i] {
+            .Reply { serial: its, .. } | .Failed { serial: its, .. } => .Some(its),
+            _ => .None,
+        }
+        if of != .Some(serial) { continue }
+        let e = try { c.events.remove(i)? } catch { std.NotFound => return .None }
+        if i > 0 && i < c.events.len() && c.events[i - 1] is .Overflow && c.events[i] is .Overflow {
+            let _ = c.events.remove(i) catch { std.NotFound => return .Some(e) }
+        }
+        return .Some(e)
+    }
+    .None
+}
+
+/// When `tick` has something to do.
+pub fn Connection.deadline(c: Connection) -> Option<u64> {
+    loop (i: u64 = 0, best: Option<u64> = .None) {
+        if i >= c.pending.len() { break best }
+        let at = c.pending[i].deadline
+        let next: Option<u64> = match best {
+            .Some(b) => if at < b { .Some(at) } else { .Some(b) },
+            .None => .Some(at),
+        }
+        continue(i + 1, next)
+    }
+}
+
+/// Gives up on the calls whose time is over.
+pub fn Connection.tick(mut c: Connection, now: u64) {
+    loop (i: u64 = 0) {
+        if i >= c.pending.len() { break }
+        if c.pending[i].deadline > now { continue(i + 1) }
+        let gone = try { c.pending.remove(i)? } catch { std.NotFound => break }
+        match gone.purpose {
+            .Caller => c.events.push(Event.Failed { serial: gone.serial, name: ERROR_NO_REPLY.clone(), text: "no answer in time" }),
+            .Hello => c.close("the bus did not answer"),
+            .Added { rule, .. } => c.unmatched(rule, ERROR_NO_REPLY, "no answer in time", now) catch {
+                Error.Malformed { .. } | Error.TooBig { .. } | Error.Closed => c.close("a match cannot be ended")
+            }
+            _ => {}
+        }
+        continue(i)
+    }
+}
+
+/// Ends the connection. Every call that waits fails.
+pub fn Connection.close(mut c: Connection, why: str) {
+    if c.closed { return }
+    c.closed = true
+    for p in c.pending {
+        if p.purpose == .Caller {
+            c.events.push(Event.Failed { serial: p.serial, name: ERROR_DISCONNECTED.clone(), text: why.clone() })
+        }
+    }
+    c.pending.clear()
+    c.output.clear()
+    c.held.clear()
+    c.input.clear()
+    for fd in c.fds { c.dropped.push(fd) }
+    c.fds.clear()
+    c.events.push(Event.Closed { why: why.clone() })
+}
+
+priv fn Connection.serial(mut c: Connection) -> u32 {
+    c.last_serial = if c.last_serial == 4294967295u32 { 1u32 } else { c.last_serial + 1 }
+    c.last_serial
+}
+
+/// Numbers the message and queues it.
+priv fn Connection.queue(mut c: Connection, mut m: Message) -> u32 fails { Error } {
+    if c.closed { fail .Closed }
+    m.serial = c.serial()
+    let bytes = m.encode()?
+    let passes = if c.auth.done() { c.auth.unix_fds } else { c.auth.wants_fds }
+    if m.fds.len() > 0 && !passes { fail .Malformed { what: "the bus passes no descriptors" } }
+    let chunk = Chunk { bytes, fds: m.fds.clone() }
+    if c.auth.done() { c.output.push(chunk) } else { c.held.push(Held { serial: m.serial, chunk }) }
+    m.serial
+}
+
+priv fn Connection.send_call(mut c: Connection, move m: Message, move purpose: Purpose, now: u64, timeout: u64) -> u32 fails { Error } {
+    let serial = c.queue(mut m)?
+    c.pending.push(Pending { serial, to: m.destination.clone(), deadline: now.saturating_add(timeout), purpose })
+    serial
+}
+
+/// Sends a method call. The answer comes as a `Reply` or `Failed` event with the returned serial.
+///
+/// Answers of others than the called program are ignored when `m.destination` is a unique name or the
+/// bus. Only the bus knows who has a well-known name at the moment it passes on the call, so then
+/// anyone on the bus who guesses the serial can answer. Where that matters, ask the bus for the owner
+/// with `GetNameOwner` and call that.
+pub fn Connection.call(mut c: Connection, move m: Message, now: u64, timeout: u64) -> u32 fails { Error } {
+    if m.kind != .Call { fail .Malformed { what: "not a call" } }
+    if m.flags & NO_REPLY_EXPECTED != 0 { return c.queue(mut m)? }
+    c.send_call(m, .Caller, now, timeout)?
+}
+
+/// Sends a signal, or any message that expects no answer. When it has descriptors and the handshake
+/// is not done, it is dropped if the bus turns out to pass none.
+pub fn Connection.send(mut c: Connection, move m: Message) -> u32 fails { Error } { c.queue(mut m)? }
+
+priv fn Connection.bus_call(mut c: Connection, member: str, move body: Vec<Value>, move purpose: Purpose, now: u64) -> u32 fails { Error } {
+    let m = method_call(BUS_NAME, BUS_PATH, BUS_NAME, member, body)
+    c.send_call(m, purpose, now, CALL_TIMEOUT)?
+}
+
+/// Asks for a well-known name. `flags` is a sum: 1 lets others take the name from us, 2 takes it from
+/// an owner that allows this, and 4 does not wait in line for it. The reply's first argument is 1 when
+/// the name is ours now, 2 when we wait in line, 3 when someone else has it, and 4 when it was ours.
+pub fn Connection.request_name(mut c: Connection, name: str, flags: u32, now: u64) -> u32 fails { Error } {
+    if !valid_bus_name(name) || name.starts_with(":") { fail .Malformed { what: "bus name" } }
+    c.bus_call("RequestName", [Value.string(name), Value.Uint32(flags)], .Caller, now)?
+}
+
+priv fn tracked(name: str) -> bool { !name.is_empty() && !name.starts_with(":") && name != BUS_NAME }
+
+priv fn owner_match(name: str) -> Match {
+    Match { sender: BUS_NAME.clone(), path: BUS_PATH.clone(), interface: BUS_NAME.clone(), member: "NameOwnerChanged", arg0: name.clone() }
+}
+
+/// Asks the bus for the signals that `wanted` describes. They come as `Signal` events with the
+/// returned number. A well-known sender is followed to whoever has that name.
+pub fn Connection.add_match(mut c: Connection, move wanted: Match, now: u64) -> u32 fails { Error } {
+    if !wanted.valid() { fail .Malformed { what: "match rule" } }
+    if tracked(wanted.sender) { c.follow(wanted.sender, now)? }
+    c.want(wanted, "", now)?
+}
+
+/// Asks the bus for a match. `follows` is as in `Rule`.
+priv fn Connection.want(mut c: Connection, move wanted: Match, follows: str, now: u64) -> u32 fails { Error } {
+    c.last_rule = if c.last_rule == 4294967295u32 { 1u32 } else { c.last_rule + 1 }
+    let id = c.last_rule
+    let text = wanted.rule()
+    let _ = c.bus_call("AddMatch", [Value.Str(text.clone())], .Added { rule: id, text }, now)?
+    c.rules.push(Rule { id, wanted, follows: follows.clone() })
+    id
+}
+
+/// One match more needs to know who has `name`.
+priv fn Connection.follow(mut c: Connection, name: str, now: u64) fails { Error } {
+    for o in mut c.owners {
+        if o.name != name { continue }
+        o.users += 1
+        return
+    }
+    // In this order the owner is known before the first signal of the match arrives.
+    let rule = c.want(owner_match(name), name, now)?
+    let _ = c.bus_call("GetNameOwner", [Value.string(name)], .Owner(name.clone()), now)?
+    c.owners.push(Owner { name: name.clone(), unique: "", users: 1, rule })
+}
+
+/// Ends the match that `add_match` returned the number of. A number without a match is ignored.
+pub fn Connection.remove_match(mut c: Connection, id: u32, now: u64) fails { Error } {
+    // The caller never got the number of a match that follows an owner.
+    for o in c.owners {
+        if o.rule == id { return }
+    }
+    let .Some(gone) = c.take_rule(id) else { return }
+    c.take_back(gone, now)?
+}
+
+/// Ends a match at the bus that is no longer among the rules.
+priv fn Connection.take_back(mut c: Connection, gone: Rule, now: u64) fails { Error } {
+    // The bus counts matches with the same text. Taking back one that it did not accept would end
+    // another, so before its answer that waits for `accepted`.
+    if gone.accepted { c.bus_call("RemoveMatch", [Value.Str(gone.wanted.rule())], .Ignored, now)? }
+    c.unfollow(gone.wanted.sender, now)?
+}
+
+priv fn Connection.take_rule(mut c: Connection, id: u32) -> Option<Rule> {
+    for i in 0..c.rules.len() {
+        if c.rules[i].id != id { continue }
+        let gone = try { c.rules.remove(i)? } catch { std.NotFound => return .None }
+        return .Some(gone)
+    }
+    .None
+}
+
+/// One match less needs to know who has `name`.
+priv fn Connection.unfollow(mut c: Connection, name: str, now: u64) fails { Error } {
+    for i in 0..c.owners.len() {
+        if c.owners[i].name != name { continue }
+        c.owners[i].users -= 1
+        if c.owners[i].users > 0 { return }
+        let gone = c.owners.remove(i) catch { std.NotFound => return }
+        let .Some(rule) = c.take_rule(gone.rule) else { return }
+        return c.take_back(rule, now)?
+    }
+}
+
+/// The bus accepts a match.
+priv fn Connection.accepted(mut c: Connection, rule: u32, text: str, now: u64) fails { Error } {
+    for r in mut c.rules {
+        if r.id != rule { continue }
+        r.accepted = true
+        return
+    }
+    // It has ended in the meantime.
+    let _ = c.bus_call("RemoveMatch", [Value.string(text)], .Ignored, now)?
+}
+
+/// Gives up on a match that the bus did not accept.
+priv fn Connection.unmatched(mut c: Connection, rule: u32, name: str, text: str, now: u64) fails { Error } {
+    // It may have ended before the bus answered.
+    let .Some(gone) = c.take_rule(rule) else { return }
+    if gone.follows.is_empty() {
+        c.events.push(Event.Unmatched { rule, name: name.clone(), text: text.clone() })
+        return c.take_back(gone, now)?
+    }
+    // Without the owner of the name, the matches that name it as their sender cannot work.
+    let without: Vec<u32> = []
+    for r in c.rules {
+        if r.wanted.sender == gone.follows { without.push(r.id) }
+    }
+    for id in without { c.unmatched(id, name, text, now)? }
+}
+
+/// The unique name that has `name` now.
+priv fn Connection.owner_of(c: Connection, name: str) -> str {
+    for o in c.owners {
+        if o.name == name { return o.unique.clone() }
+    }
+    name.clone()
+}
+
+/// Adds the interface to the object at `path`, in place of one with the same name.
+pub fn Connection.export(mut c: Connection, path: str, move interface: Interface) fails { Error } {
+    if !valid_path(path) || !interface.valid() { fail .Malformed { what: "exported interface" } }
+    for p in interface.properties { sendable(p.name, p.value)? }
+    for o in mut c.objects {
+        if o.path != path { continue }
+        for i in mut o.interfaces {
+            if i.name == interface.name {
+                i = interface.clone()
+                return
+            }
+        }
+        o.interfaces.push(interface)
+        return
+    }
+    c.objects.push(Object { path: path.clone(), interfaces: [interface] })
+}
+
+/// Removes the object at `path` with all its interfaces.
+pub fn Connection.unexport(mut c: Connection, path: str) {
+    loop (i: u64 = 0) {
+        if i >= c.objects.len() { break }
+        if c.objects[i].path != path { continue(i + 1) }
+        let _ = try { c.objects.remove(i)? } catch { std.NotFound => break }
+        break
+    }
+}
+
+/// Fails when others cannot read a property with this value, such as a text with a NUL.
+priv fn sendable(name: str, value: Value) fails { Error } {
+    let out: Vec<u8> = []
+    put(mut out, dictionary([option(name, value.clone())]), 0)?
+}
+
+/// Changes an exported property and tells the others, when the value is new. An unknown property is
+/// refused, and so is a value that cannot be sent.
+pub fn Connection.set_property(mut c: Connection, path: str, interface: str, name: str, move value: Value) fails { Error } {
+    sendable(name, value)?
+    let found = false
+    let changed = false
+    for o in mut c.objects {
+        if o.path != path { continue }
+        for i in mut o.interfaces {
+            if i.name != interface { continue }
+            for p in mut i.properties {
+                if p.name != name { continue }
+                if p.value.signature() != value.signature() { fail .Malformed { what: "type of a property" } }
+                found = true
+                changed = !same(p.value, value)
+                p.value = value.clone()
+            }
+        }
+    }
+    if !found { fail .Malformed { what: "unknown property" } }
+    if !changed { return }
+    let empty: Vec<Value> = []
+    let news = dictionary([option(name, value)])
+    let m = signal(path, PROPERTIES, "PropertiesChanged", [Value.string(interface), news, Value.array("s", empty)])
+    let _ = c.queue(mut m)?
+}
+
+/// Whether two values are sent as the same bytes.
+priv fn same(a: Value, b: Value) -> bool {
+    let one: Vec<u8> = []
+    let two: Vec<u8> = []
+    let equal = try {
+        put(mut one, a, 0)?
+        put(mut two, b, 0)?
+        one == two
+    } catch { Error.Malformed { .. } | Error.TooBig { .. } | Error.Closed => false }
+    equal
+}
+
+/// Answers a call, when its sender waits for an answer.
+pub fn Connection.reply(mut c: Connection, call: Message, move body: Vec<Value>, move fds: Vec<i32>) fails { Error } {
+    if call.flags & NO_REPLY_EXPECTED != 0 { return }
+    let m = Message { kind: .Return, reply_serial: call.serial, destination: call.sender.clone(), body, fds }
+    let _ = c.queue(mut m)?
+}
+
+pub fn Connection.reply_error(mut c: Connection, call: Message, name: str, text: str) fails { Error } {
+    if call.flags & NO_REPLY_EXPECTED != 0 { return }
+    let m = Message {
+        kind: .Error
+        reply_serial: call.serial
+        destination: call.sender.clone()
+        error_name: name.clone()
+        body: [Value.string(text)]
+    }
+    let _ = c.queue(mut m)?
+}
+
+/// Answers a call for the caller of this library. When the answer cannot be sent, because it is too
+/// big for one, the sender hears that.
+priv fn Connection.respond(mut c: Connection, call: Message, move body: Vec<Value>) fails { Error } {
+    try { c.reply(call, body, [])? } catch {
+        Error.Malformed { .. } | Error.TooBig { .. } => c.reply_error(call, ERROR_FAILED, "the answer cannot be sent")?,
+        Error.Closed => fail .Closed,
+    }
+}
+
+/// Takes bytes that arrived, with the descriptors that came with them.
+pub fn Connection.receive(mut c: Connection, bytes: [u8], move fds: Vec<i32>, now: u64) {
+    if c.closed {
+        for fd in fds { c.dropped.push(fd) }
+        return
+    }
+    for fd in fds { c.fds.push(fd) }
+    if c.fds.len() > MAX_WAITING_FDS { return c.close("too many descriptors") }
+    let why: str = try {
+        if c.auth.done() { c.input.push_bytes(bytes) } else { c.handshake(bytes)? }
+        c.consume(now)?
+        ""
+    } catch {
+        Error.Malformed { what } => what.clone(),
+        Error.TooBig { what } => "too big: $what",
+        Error.Closed => "the bus refused us"
+    }
+    if !why.is_empty() { c.close(why) }
+}
+
+priv fn Connection.handshake(mut c: Connection, bytes: [u8]) fails { Error } {
+    let out: Vec<u8> = []
+    let rest = c.auth.receive(bytes, mut out)?
+    let none: Vec<i32> = []
+    if out.len() > 0 { c.output.push(Chunk { bytes: out, fds: none }) }
+    if !c.auth.done() { return }
+    let held: Vec<Held> = []
+    std.mem.swap(mut held, mut c.held)
+    for h in held {
+        if h.chunk.fds.len() > 0 && !c.auth.unix_fds {
+            c.unsent(h.serial)
+        } else {
+            c.output.push(h.chunk.clone())
+        }
+    }
+    c.input.push_bytes(rest)
+}
+
+/// Fails a call that the bus would not take because it has descriptors.
+priv fn Connection.unsent(mut c: Connection, serial: u32) {
+    for i in 0..c.pending.len() {
+        if c.pending[i].serial != serial { continue }
+        let _ = c.pending.remove(i) catch { std.NotFound => return }
+        c.events.push(Event.Failed { serial, name: ERROR_NOT_SUPPORTED.clone(), text: "the bus passes no descriptors" })
+        return
+    }
+}
+
+/// Handles every whole message in the input.
+priv fn Connection.consume(mut c: Connection, now: u64) fails { Error } {
+    loop {
+        if c.closed { break }
+        let .Some(length) = frame_length(c.input)? else { break }
+        if c.input.len() < length { break }
+        let found = decode(c.input.view_of()[0..length])?
+        c.input.consume(length)
+        let message = found.message.clone()
+        if found.unix_fds > c.fds.len() { fail .Malformed { what: "descriptors are missing" } }
+        message.fds = c.fds.view_of()[0..found.unix_fds].to_vec()
+        c.fds.drop_front(found.unix_fds)
+        c.handle(message, now)?
+    }
+}
+
+priv fn Connection.discard(mut c: Connection, m: Message) {
+    for fd in m.fds { c.dropped.push(fd) }
+}
+
+priv fn Connection.handle(mut c: Connection, move m: Message, now: u64) fails { Error } {
+    match m.kind {
+        .Return | .Error => c.answered(m, now)?,
+        .Signal => c.heard(m),
+        .Call => c.asked(m)?,
+        .Unknown => c.discard(m),
+    }
+}
+
+/// Whether `sender` may answer a call of `to`. The bus writes the sender into each message, and
+/// answers itself when it cannot pass on a call. It alone knows who has a well-known name.
+priv fn may_answer(to: str, sender: str) -> bool {
+    if sender == BUS_NAME { return true }
+    if to == BUS_NAME { return false }
+    !to.starts_with(":") || sender == to
+}
+
+priv fn Connection.answered(mut c: Connection, move m: Message, now: u64) fails { Error } {
+    loop (i: u64 = 0) {
+        if i >= c.pending.len() { break c.discard(m) }
+        if c.pending[i].serial != m.reply_serial { continue(i + 1) }
+        if !may_answer(c.pending[i].to, m.sender) { break c.discard(m) }
+        let waiting = try { c.pending.remove(i)? } catch { std.NotFound => break c.discard(m) }
+        match waiting.purpose {
+            .Caller => {
+                if m.kind == .Return {
+                    c.events.push(Event.Reply { serial: waiting.serial, message: m })
+                } else {
+                    c.discard(m)
+                    c.events.push(Event.Failed { serial: waiting.serial, name: m.error_name.clone(), text: m.error_text() })
+                }
+            }
+            .Hello => {
+                let name: str = if m.kind == .Return { m.error_text() } else { "" }
+                c.discard(m)
+                if name.is_empty() {
+                    c.close("the bus refused Hello")
+                } else {
+                    c.unique = name
+                    c.events.push(Event.Ready)
+                }
+            }
+            .Owner(wanted) => {
+                if m.kind == .Return { c.owned(wanted, m.error_text()) }
+                c.discard(m)
+            }
+            .Added { rule, text } => {
+                if m.kind == .Error { c.unmatched(rule, m.error_name, m.error_text(), now)? } else { c.accepted(rule, text, now)? }
+                c.discard(m)
+            }
+            .Ignored => c.discard(m),
+        }
+        break
+    }
+}
+
+priv fn Connection.owned(mut c: Connection, name: str, unique: str) {
+    for o in mut c.owners {
+        if o.name == name { o.unique = unique.clone() }
+    }
+}
+
+/// Marks the place of a message that finds none.
+priv fn Connection.lost(mut c: Connection) {
+    if !(c.events[c.events.len() - 1] is .Overflow) { c.events.push(.Overflow) }
+}
+
+priv fn Connection.heard(mut c: Connection, move m: Message) {
+    // Only the bus itself may say who owns a name.
+    if m.sender == BUS_NAME && m.member == "NameOwnerChanged" && m.interface == BUS_NAME && m.body.len() == 3 {
+        let name = m.body[0].as_str() ?? ""
+        let new_owner = m.body[2].as_str() ?? ""
+        c.owned(name, new_owner)
+    }
+    let rules: Vec<u32> = []
+    for r in c.rules {
+        if !r.follows.is_empty() { continue }
+        let owner: str = if tracked(r.wanted.sender) { c.owner_of(r.wanted.sender) } else { r.wanted.sender.clone() }
+        if r.wanted.accepts(m, owner) { rules.push(r.id) }
+    }
+    if rules.len() == 0 { return c.discard(m) }
+    if c.events.len() >= MAX_EVENTS {
+        c.lost()
+        return c.discard(m)
+    }
+    c.events.push(Event.Signal { rules, message: m })
+}
+
+/// Answers what every object answers, and hands the rest to the caller.
+priv fn Connection.asked(mut c: Connection, move m: Message) fails { Error } {
+    if m.interface == PEER {
+        if m.member == "Ping" {
+            c.reply(m, [], [])?
+        } else {
+            c.reply_error(m, ERROR_UNKNOWN_METHOD, "no such method")?
+        }
+        return c.discard(m)
+    }
+    if m.member == "Introspect" && (m.interface == INTROSPECTABLE || m.interface.is_empty()) {
+        if introspect(c.objects, m.path) is .Some(xml) {
+            c.respond(m, [Value.Str(xml.clone())])?
+        } else {
+            c.reply_error(m, ERROR_UNKNOWN_OBJECT, "no such object")?
+        }
+        return c.discard(m)
+    }
+    let verdict = judge(c.objects, m)
+    match verdict {
+        .Answer(body) => {
+            c.respond(m, body.clone())?
+            c.discard(m)
+        }
+        .Refuse { name, text } => {
+            c.reply_error(m, name, text)?
+            c.discard(m)
+        }
+        .Deliver => {
+            if c.events.len() >= MAX_EVENTS {
+                if m.flags & NO_REPLY_EXPECTED != 0 { c.lost() }
+                c.reply_error(m, ERROR_LIMITS_EXCEEDED, "too many calls wait")?
+                return c.discard(m)
+            }
+            c.events.push(Event.Call { message: m })
+        }
+    }
+}
+
+priv enum Verdict {
+    Answer(Vec<Value>)
+    Refuse { name: str, text: str }
+    Deliver
+}
+
+priv fn refuse(name: str, text: str) -> Verdict { Verdict.Refuse { name: name.clone(), text: text.clone() } }
+
+priv fn judge(objects: Vec<Object>, m: Message) -> Verdict {
+    for o in objects {
+        if o.path != m.path { continue }
+        if m.interface == PROPERTIES { return properties(o, m) }
+        let interface_found = false
+        for i in o.interfaces {
+            if !m.interface.is_empty() && i.name != m.interface { continue }
+            interface_found = true
+            for method in i.methods {
+                if method.name != m.member { continue }
+                if method.takes != signature_of(m.body) { return refuse(ERROR_INVALID_ARGS, "wrong arguments") }
+                return .Deliver
+            }
+        }
+        if !m.interface.is_empty() && !interface_found { return refuse(ERROR_UNKNOWN_INTERFACE, "no such interface") }
+        return refuse(ERROR_UNKNOWN_METHOD, "no such method")
+    }
+    refuse(ERROR_UNKNOWN_OBJECT, "no such object")
+}
+
+priv fn properties(o: Object, m: Message) -> Verdict {
+    let signature = signature_of(m.body)
+    if m.member == "Set" { return refuse(ERROR_READ_ONLY, "the property cannot be written") }
+    let one = m.member == "Get" && signature == "ss"
+    let all = m.member == "GetAll" && signature == "s"
+    if !one && !all {
+        if m.member == "Get" || m.member == "GetAll" { return refuse(ERROR_INVALID_ARGS, "wrong arguments") }
+        return refuse(ERROR_UNKNOWN_METHOD, "no such method")
+    }
+    let interface = m.body[0].as_str() ?? ""
+    let name: str = if one { m.body[1].as_str() ?? "" } else { "" }
+    let found: Vec<Named> = []
+    let known = false
+    for i in o.interfaces {
+        if !interface.is_empty() && i.name != interface { continue }
+        known = true
+        for p in i.properties {
+            if all { found.push(Named { name: p.name.clone(), value: p.value.clone() }) }
+            if one && p.name == name {
+                let body: Vec<Value> = [Value.variant(p.value.clone())]
+                return .Answer(body)
+            }
+        }
+    }
+    if !known { return refuse(ERROR_UNKNOWN_INTERFACE, "no such interface") }
+    if one { return refuse(ERROR_UNKNOWN_PROPERTY, "no such property") }
+    let body: Vec<Value> = [dictionary(found)]
+    .Answer(body)
+}

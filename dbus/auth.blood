@@ -1,0 +1,94 @@
+/// The client side of the SASL handshake that starts a connection (chapter "Authentication Protocol"),
+/// with the EXTERNAL mechanism: the server takes the user from the credentials of the socket.
+namespace dbus
+
+/// A line of the server is at most this long.
+priv const MAX_LINE: u64 = 16384
+
+@derive(Copy, Eq, Show)
+enum Step {
+    /// Waits for the answer to AUTH.
+    Asked
+    /// Waits for the answer to NEGOTIATE_UNIX_FD.
+    Negotiating
+    Done
+}
+
+pub struct Auth {
+    step: Step
+    /// Whether to ask the server to pass file descriptors.
+    wants_fds: bool
+    line: Vec<u8> = []
+    /// Whether the server agreed to pass file descriptors.
+    pub unix_fds: bool = false
+    /// The identifier of the server.
+    pub guid: str = ""
+}
+
+/// The handshake for the user with the number `uid`, and the bytes to send first.
+pub fn Auth.new(uid: u32, wants_fds: bool) -> (Auth, Vec<u8>) {
+    let digits = ""
+    std.text.push_u64(mut digits, uid.to_u64())
+    let out: Vec<u8> = [0u8]
+    out.push_str("AUTH EXTERNAL ")
+    for c in std.bytes.of_str(digits) { out.push_hex(c.to_u64(), 2, .Lower) }
+    out.push_str("\r\n")
+    (Auth { step: .Asked, wants_fds }, out)
+}
+
+pub fn Auth.done(a: Auth) -> bool { a.step == .Done }
+
+/// Takes bytes of the server and appends the answers to `out`. Once the handshake is done, returns
+/// the bytes that are already part of the message stream.
+pub fn Auth.receive(mut a: Auth, bytes: [u8], mut out: Vec<u8>) -> Vec<u8> fails { Error } {
+    let rest: Vec<u8> = []
+    for c in bytes {
+        if a.step == .Done {
+            rest.push(c)
+            continue
+        }
+        if a.line.len() >= MAX_LINE { fail .Malformed { what: "authentication line is too long" } }
+        a.line.push(c)
+        let n = a.line.len()
+        if c != '\n' || n < 2 || a.line[n - 2] != '\r' { continue }
+        let text = try { std.text.from_utf8_slice(a.line.view_of()[0..n - 2])? } catch {
+            std.Malformed { .. } => fail .Malformed { what: "authentication line" }
+        }
+        a.line.clear()
+        a.answer(text, mut out)?
+    }
+    rest
+}
+
+priv fn Auth.answer(mut a: Auth, line: str, mut out: Vec<u8>) fails { Error } {
+    let words = line.split(" ")
+    let command: str = if words.len() > 0 { words[0].clone() } else { "" }
+    if command == "REJECTED" { fail .Closed }
+    if a.step == .Asked {
+        if command == "OK" && words.len() > 1 {
+            a.guid = words[1].clone()
+            if !a.wants_fds { return a.begin(mut out) }
+            a.step = .Negotiating
+            out.push_str("NEGOTIATE_UNIX_FD\r\n")
+        } else if command == "DATA" {
+            out.push_str("DATA\r\n")
+        } else if command == "ERROR" {
+            fail .Closed
+        } else {
+            out.push_str("ERROR\r\n")
+        }
+        return
+    }
+    // The answer to NEGOTIATE_UNIX_FD: a server that cannot pass descriptors says ERROR.
+    if command == "AGREE_UNIX_FD" {
+        a.unix_fds = true
+    } else if command != "ERROR" {
+        fail .Malformed { what: "authentication answer" }
+    }
+    a.begin(mut out)
+}
+
+priv fn Auth.begin(mut a: Auth, mut out: Vec<u8>) {
+    out.push_str("BEGIN\r\n")
+    a.step = .Done
+}

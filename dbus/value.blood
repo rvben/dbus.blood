@@ -1,0 +1,307 @@
+/// Values of the D-Bus type system and the signatures that name their types.
+namespace dbus
+
+/// What can go wrong with a message or a value.
+@derive(Eq, Show)
+pub enum Error {
+    /// The bytes or the value do not follow the specification.
+    Malformed { what: str }
+    /// A limit of the specification is passed.
+    TooBig { what: str }
+    /// The connection is closed, or the server refused us.
+    Closed
+}
+
+/// Limits of the specification, chapter "Message Protocol".
+pub const MAX_MESSAGE: u64 = 134217728
+pub const MAX_ARRAY: u64 = 67108864
+pub const MAX_SIGNATURE: u64 = 255
+priv const MAX_NESTING: u64 = 32
+const MAX_DEPTH: u64 = 64
+
+/// One value of any D-Bus type.
+@derive(Eq, Show)
+pub enum Value {
+    Byte(u8)
+    Bool(bool)
+    Int16(i16)
+    Uint16(u16)
+    Int32(i32)
+    Uint32(u32)
+    Int64(i64)
+    Uint64(u64)
+    /// The bits of an IEEE 754 double. `Value.double` and `as_double` convert.
+    Double(u64)
+    Str(str)
+    Path(str)
+    Signature(str)
+    /// The place of a file descriptor in the list that travels with the message.
+    Fd(u32)
+    /// An array of bytes, type `ay`.
+    Bytes(Vec<u8>)
+    /// Any other array. `element` is the signature of one element, which all items have.
+    Array { element: str, items: Vec<Value> }
+    Struct(Vec<Value>)
+    /// One entry of a dictionary. Only an element of an array.
+    Entry { key: Box<Value>, value: Box<Value> }
+    Variant(Box<Value>)
+}
+
+pub fn Value.string(s: str) -> Value { Value.Str(s.clone()) }
+pub fn Value.object_path(s: str) -> Value { Value.Path(s.clone()) }
+pub fn Value.double(x: f64) -> Value { Value.Double(f64.to_bits(x)) }
+pub fn Value.variant(move v: Value) -> Value { Value.Variant(Box.new(v)) }
+
+pub fn Value.entry(move key: Value, move value: Value) -> Value {
+    Value.Entry { key: Box.new(key), value: Box.new(value) }
+}
+
+/// An array whose elements have the signature `element`.
+pub fn Value.array(element: str, move items: Vec<Value>) -> Value {
+    Value.Array { element: element.clone(), items }
+}
+
+/// The signature of the value's type.
+pub fn Value.signature(v: Value) -> str {
+    let out: Vec<u8> = []
+    push_signature(v, mut out, 0)
+    text_of(out)
+}
+
+/// The signatures of all values, one after the other: the signature of a message body.
+pub fn signature_of(values: [Value]) -> str {
+    let out: Vec<u8> = []
+    for v in values { push_signature(v, mut out, 0) }
+    text_of(out)
+}
+
+priv fn text_of(bytes: Vec<u8>) -> str {
+    let s = std.text.from_utf8_slice(bytes) ?? ""
+    s
+}
+
+/// A value that is nested too deeply gets a signature that no check accepts.
+priv fn push_signature(v: Value, mut out: Vec<u8>, depth: u64) {
+    if depth > MAX_DEPTH || out.len() > MAX_SIGNATURE { return }
+    match v {
+        .Byte(_) => out.push_str("y"),
+        .Bool(_) => out.push_str("b"),
+        .Int16(_) => out.push_str("n"),
+        .Uint16(_) => out.push_str("q"),
+        .Int32(_) => out.push_str("i"),
+        .Uint32(_) => out.push_str("u"),
+        .Int64(_) => out.push_str("x"),
+        .Uint64(_) => out.push_str("t"),
+        .Double(_) => out.push_str("d"),
+        .Str(_) => out.push_str("s"),
+        .Path(_) => out.push_str("o"),
+        .Signature(_) => out.push_str("g"),
+        .Fd(_) => out.push_str("h"),
+        .Bytes(_) => out.push_str("ay"),
+        .Array { element, .. } => {
+            out.push_str("a")
+            out.push_str(element)
+        }
+        .Struct(fields) => {
+            out.push_str("(")
+            for f in fields { push_signature(f, mut out, depth + 1) }
+            out.push_str(")")
+        }
+        .Entry { key, value } => {
+            out.push_str("{")
+            push_signature(Box.view(key), mut out, depth + 1)
+            push_signature(Box.view(value), mut out, depth + 1)
+            out.push_str("}")
+        }
+        .Variant(_) => out.push_str("v"),
+    }
+}
+
+priv fn is_basic(code: u8) -> bool {
+    code == 'y' || code == 'b' || code == 'n' || code == 'q'
+        || code == 'i' || code == 'u' || code == 'x' || code == 't'
+        || code == 'd' || code == 's' || code == 'o' || code == 'g'
+        || code == 'h'
+}
+
+/// Where the single complete type that starts at `at` ends. `.None` if no valid type starts there.
+fn type_end(sig: [u8], at: u64, arrays: u64, structs: u64) -> Option<u64> {
+    if at >= sig.len() { return .None }
+    let code = sig[at]
+    if is_basic(code) || code == 'v' { return .Some(at + 1) }
+    if code == 'a' {
+        if arrays >= MAX_NESTING || at + 1 >= sig.len() { return .None }
+        if sig[at + 1] != '{' { return type_end(sig, at + 1, arrays + 1, structs) }
+        // A dictionary entry: a basic key and one value.
+        if structs >= MAX_NESTING || at + 2 >= sig.len() || !is_basic(sig[at + 2]) { return .None }
+        let .Some(end) = type_end(sig, at + 3, arrays + 1, structs + 1) else { return .None }
+        if end >= sig.len() || sig[end] != '}' { return .None }
+        return .Some(end + 1)
+    }
+    if code != '(' || structs >= MAX_NESTING { return .None }
+    loop (i: u64 = at + 1) {
+        if i >= sig.len() { break .None }
+        if sig[i] == ')' {
+            // A struct without fields is not allowed.
+            if i == at + 1 { break .None }
+            break .Some(i + 1)
+        }
+        let .Some(end) = type_end(sig, i, arrays, structs + 1) else { break .None }
+        continue(end)
+    }
+}
+
+/// Whether `s` is a list of complete types within the limits.
+pub fn valid_signature(s: str) -> bool {
+    if s.len() > MAX_SIGNATURE { return false }
+    let bytes = std.bytes.of_str(s)
+    loop (at: u64 = 0) {
+        if at == bytes.len() { break true }
+        let .Some(end) = type_end(bytes, at, 0, 0) else { break false }
+        continue(end)
+    }
+}
+
+/// Whether `s` is exactly one complete type. A dictionary entry is one only behind its `a`.
+pub fn single_type(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_SIGNATURE { return false }
+    let bytes = std.bytes.of_str(s)
+    let .Some(end) = type_end(bytes, 0, 0, 0) else { return false }
+    end == bytes.len()
+}
+
+/// The boundary on which a value of the type that starts with `code` is aligned.
+fn alignment(code: u8) -> u64 {
+    if code == 'y' || code == 'g' || code == 'v' { return 1 }
+    if code == 'n' || code == 'q' { return 2 }
+    if code == 'x' || code == 't' || code == 'd' || code == '(' || code == '{' { return 8 }
+    4
+}
+
+/// The text of a `Str`, `Path` or `Signature`, also inside variants.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Path(s) => .Some(s.clone()),
+        .Signature(s) => .Some(s.clone()),
+        .Variant(inner) => Value.as_str(Box.view(inner)),
+        _ => .None,
+    }
+}
+
+/// An unsigned number of any width, also inside variants. A negative signed number is none.
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .Byte(x) => .Some(x.to_u64()),
+        .Uint16(x) => .Some(x.to_u64()),
+        .Uint32(x) => .Some(x.to_u64()),
+        .Uint64(x) => .Some(x),
+        .Int16(x) => if x >= 0 { .Some(x.to_u64()) } else { .None },
+        .Int32(x) => if x >= 0 { .Some(x.to_u64()) } else { .None },
+        .Int64(x) => if x >= 0 { .Some(x.to_u64()) } else { .None },
+        .Variant(inner) => Value.as_u64(Box.view(inner)),
+        _ => .None,
+    }
+}
+
+/// A signed number of at most 32 bits, also inside variants.
+pub fn Value.as_i32(v: Value) -> Option<i32> {
+    match v {
+        .Int16(x) => .Some(x.to_i32()),
+        .Int32(x) => .Some(x),
+        .Variant(inner) => Value.as_i32(Box.view(inner)),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(x) => .Some(x),
+        .Variant(inner) => Value.as_bool(Box.view(inner)),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_double(v: Value) -> Option<f64> {
+    match v {
+        .Double(x) => .Some(f64.from_bits(x)),
+        .Variant(inner) => Value.as_double(Box.view(inner)),
+        _ => .None,
+    }
+}
+
+/// A signed number of any width, also inside variants. An unsigned number is none.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int16(x) => .Some(x.to_i64()),
+        .Int32(x) => .Some(x.to_i64()),
+        .Int64(x) => .Some(x),
+        .Variant(inner) => Value.as_i64(Box.view(inner)),
+        _ => .None,
+    }
+}
+
+/// The elements of an array or the fields of a struct, also inside variants. An array of bytes is
+/// none: `as_bytes` reads it.
+pub fn Value.as_items(v: Value) -> Option<Vec<Value>> {
+    match v {
+        .Array { items, .. } => .Some(items.clone()),
+        .Struct(fields) => .Some(fields.clone()),
+        .Variant(inner) => Value.as_items(Box.view(inner)),
+        _ => .None,
+    }
+}
+
+/// An array of bytes, also inside variants.
+pub fn Value.as_bytes(v: Value) -> Option<Vec<u8>> {
+    match v {
+        .Bytes(bytes) => .Some(bytes.clone()),
+        .Variant(inner) => Value.as_bytes(Box.view(inner)),
+        _ => .None,
+    }
+}
+
+/// What a dictionary with text keys has under `key`, without the variant around it.
+pub fn Value.lookup(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Variant(inner) => Value.lookup(Box.view(inner), key),
+        .Array { items, .. } => {
+            for item in items {
+                if item is .Entry { key: k, value } {
+                    if Value.as_str(Box.view(k)) is .Some(name) {
+                        if name == key { return .Some(unwrapped(Box.view(value))) }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn unwrapped(v: Value) -> Value {
+    match v {
+        .Variant(inner) => copy_of(Box.view(inner)),
+        _ => copy_of(v),
+    }
+}
+
+/// One key of a dictionary of type `a{sv}`.
+pub struct Named {
+    pub name: str
+    pub value: Value
+}
+
+pub fn option(name: str, move value: Value) -> Named { Named { name: name.clone(), value } }
+
+/// A dictionary of type `a{sv}`, which most interfaces use for options.
+pub fn dictionary(move options: Vec<Named>) -> Value {
+    let items: Vec<Value> = []
+    for o in options {
+        items.push(Value.entry(Value.Str(o.name.clone()), Value.variant(o.value.clone())))
+    }
+    Value.array("{sv}", items)
+}
+
+/// An own copy of a value that is only borrowed.
+fn copy_of(v: Value) -> Value { v.clone() }

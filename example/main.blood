@@ -1,0 +1,30 @@
+/// Lists the names on the session bus.
+namespace example
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix } {
+    try {
+        let bus = dbus.io.Bus.session()?
+        defer bus.close()
+        let answer = bus.call(dbus.method_call(dbus.BUS_NAME, dbus.BUS_PATH, dbus.BUS_NAME, "ListNames", []))?
+        std.sys.Stdio.write_out("We are ${bus.link.unique}. On the bus:\n")?
+        if answer.arg(0) is .Some(names) {
+            for name in names.as_items() ?? [] {
+                let text = name.as_str() ?? ""
+                std.sys.Stdio.write_out("  $text\n")?
+            }
+        }
+        0
+    } catch {
+        dbus.io.BusError.NoBus { why } => failed("no bus: $why"),
+        dbus.io.BusError.Refused { name, text } => failed("$name: $text"),
+        dbus.Error.Malformed { what } => failed("the message is wrong: $what"),
+        dbus.Error.TooBig { what } => failed("the message is too big: $what"),
+        dbus.Error.Closed => failed("the connection ended"),
+        std.sys.IoError { path, .. } => failed("the socket failed: $path"),
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("example: $why")
+    1
+}

@@ -1,0 +1,3 @@
+Workspace {
+    members: ["dbus", "io", "check", "example"]
+}

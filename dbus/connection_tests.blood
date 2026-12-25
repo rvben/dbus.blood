@@ -1,0 +1,775 @@
+namespace dbus
+
+const PORTAL: str = "org.example.Portal"
+
+fn server_bytes(m: Message, serial: u32) -> Vec<u8> fails { Error } {
+    let own = m.clone()
+    own.serial = serial
+    own.encode()?
+}
+
+fn sent(mut c: Connection) -> Vec<Message> fails { Error } {
+    let out: Vec<Message> = []
+    for chunk in c.take_output() {
+        let found = decode(chunk.bytes)?
+        out.push(found.message.clone())
+    }
+    out
+}
+
+fn answer(to: u32, move body: Vec<Value>) -> Message {
+    Message { kind: .Return, reply_serial: to, sender: BUS_NAME.clone(), body }
+}
+
+/// How the bus refuses a match when it has too many.
+fn too_many(to: u32) -> Message {
+    Message { kind: .Error, reply_serial: to, sender: BUS_NAME.clone(), error_name: ERROR_LIMITS_EXCEEDED.clone(), body: [Value.string("too many")] }
+}
+
+fn feed(mut c: Connection, m: Message, serial: u32) fails { Error } {
+    let bytes = server_bytes(m, serial)?
+    let none: Vec<i32> = []
+    c.receive(bytes, none, 0)
+}
+
+/// A connection that is past the handshake and has its name.
+fn ready() -> Connection fails { Error } {
+    let c = Connection.with_fds(1000, 0)
+    let _ = c.take_output()
+    let none: Vec<i32> = []
+    c.receive(std.bytes.of_str("OK 1234deadbeef\r\nAGREE_UNIX_FD\r\n"), none, 0)
+    let out = c.take_output()
+    // The answers of the handshake and Hello.
+    let hello = decode(out[out.len() - 1].bytes)?
+    feed(mut c, answer(hello.message.serial, [Value.string(":1.5")]), 1)?
+    assert c.next_event() is .Some(.Ready)
+    c
+}
+
+test "the handshake authenticates the user and asks for descriptors" {
+    let c = Connection.with_fds(1000, 0)
+    let first = c.take_output()
+    assert first.len() == 1
+    assert first[0].bytes == std.bytes.of_str("\u{0}AUTH EXTERNAL 31303030\r\n")
+    let none: Vec<i32> = []
+    // The answer arrives in pieces.
+    c.receive(std.bytes.of_str("OK 12"), none, 0)
+    assert c.take_output().len() == 0
+    let more: Vec<i32> = []
+    c.receive(std.bytes.of_str("34\r\n"), more, 0)
+    let second = c.take_output()
+    assert second[0].bytes == std.bytes.of_str("NEGOTIATE_UNIX_FD\r\n")
+    let last: Vec<i32> = []
+    c.receive(std.bytes.of_str("AGREE_UNIX_FD\r\n"), last, 0)
+    let third = c.take_output()
+    assert third.len() == 2
+    assert third[0].bytes == std.bytes.of_str("BEGIN\r\n")
+    let hello = decode(third[1].bytes)?
+    assert hello.message.member == "Hello"
+    assert hello.message.serial == 1
+    assert c.passes_fds()
+}
+
+test "a connection that cannot take descriptors does not ask for them" {
+    let c = Connection.new(1000, 0)
+    let with_one = method_call(PORTAL, "/p", "org.example.I", "M", [Value.Fd(0u32)])
+    with_one.fds = [7]
+    // It is refused before the handshake too.
+    assert (try c.call(with_one.clone(), 0, 1000)) is .Err(Error.Malformed { .. })
+    let _ = c.take_output()
+    let none: Vec<i32> = []
+    c.receive(std.bytes.of_str("OK 1234\r\n"), none, 0)
+    let out = c.take_output()
+    assert out.len() == 2
+    assert out[0].bytes == std.bytes.of_str("BEGIN\r\n")
+    assert decode(out[1].bytes)?.message.member == "Hello"
+    assert !c.passes_fds()
+    assert (try c.call(with_one, 0, 1000)) is .Err(Error.Malformed { .. })
+    assert !c.is_closed()
+}
+
+test "a refusal closes the connection" {
+    let c = Connection.new(1000, 0)
+    let none: Vec<i32> = []
+    c.receive(std.bytes.of_str("REJECTED EXTERNAL\r\n"), none, 0)
+    assert c.is_closed()
+    assert c.next_event() is .Some(.Closed { .. })
+}
+
+test "a reply goes to its call" {
+    let c = ready()?
+    let serial = c.call(method_call(PORTAL, "/p", "org.example.I", "M", []), 0, 1000)?
+    let out = sent(mut c)?
+    assert out[0].serial == serial
+    feed(mut c, answer(serial, [Value.Uint32(4)]), 2)?
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Reply { .. }
+    if event is .Reply { serial: got, message } {
+        assert got == serial && message.body[0].as_u64() == .Some(4)
+    }
+    assert c.deadline() == .None
+}
+
+test "only the called program and the bus can answer a call" {
+    let c = ready()?
+    let calls: Vec<u32> = []
+    for to in [BUS_NAME, ":1.9"] {
+        let serial = c.call(method_call(to, "/p", "org.example.I", "Ask", []), 0, 1000)?
+        calls.push(serial)
+        let forged = answer(serial, [Value.string("forged")])
+        for from in [":1.66", "", "org.example.Fake"] {
+            forged.sender = from.clone()
+            feed(mut c, forged, 50)?
+        }
+        assert c.next_event() is .None
+    }
+    let right = answer(calls[1], [])
+    right.sender = ":1.9"
+    feed(mut c, right, 51)?
+    let .Some(theirs) = c.next_event() else { fail Error.Closed }
+    assert theirs is .Reply { .. }
+    if theirs is .Reply { serial, .. } { assert serial == calls[1] }
+    feed(mut c, answer(calls[0], []), 52)?
+    let .Some(ours) = c.next_event() else { fail Error.Closed }
+    assert ours is .Reply { .. }
+    if ours is .Reply { serial, .. } { assert serial == calls[0] }
+    // The bus itself answers for a program that is gone.
+    let gone = c.call(method_call(":1.9", "/p", "org.example.I", "Ask", []), 0, 1000)?
+    let error = Message { kind: .Error, reply_serial: gone, sender: BUS_NAME.clone(), error_name: "org.freedesktop.DBus.Error.NoReply" }
+    feed(mut c, error, 53)?
+    assert c.next_event() is .Some(.Failed { .. })
+}
+
+test "an answer can be taken before its turn" {
+    let c = ready()?
+    let one = c.call(method_call(PORTAL, "/p", "org.example.I", "M", []), 0, 1000)?
+    let two = c.call(method_call(PORTAL, "/p", "org.example.I", "N", []), 0, 1000)?
+    feed(mut c, answer(one, []), 2)?
+    assert c.take_answer(two) is .None
+    let error = Message { kind: .Error, reply_serial: two, sender: ":1.9", error_name: "org.example.Error.No" }
+    feed(mut c, error, 3)?
+    assert c.take_answer(two) is .Some(.Failed { .. })
+    assert c.take_answer(two) is .None
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Reply { .. }
+    if event is .Reply { serial, .. } { assert serial == one }
+    assert c.next_event() is .None
+}
+
+test "an error reply and silence both fail the call" {
+    let c = ready()?
+    let one = c.call(method_call(PORTAL, "/p", "org.example.I", "M", []), 0, 1000)?
+    let two = c.call(method_call(PORTAL, "/p", "org.example.I", "N", []), 0, 500)?
+    assert c.deadline() == .Some(500)
+    c.tick(499)
+    assert c.next_event() is .None
+    c.tick(500)
+    let .Some(late) = c.next_event() else { fail Error.Closed }
+    assert late is .Failed { .. }
+    if late is .Failed { serial, name, .. } { assert serial == two && name == ERROR_NO_REPLY }
+    let error = Message {
+        kind: .Error
+        reply_serial: one
+        error_name: "org.example.Error.No"
+        body: [Value.string("not today")]
+    }
+    feed(mut c, error, 3)?
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Failed { .. }
+    if event is .Failed { name, text, .. } { assert name == "org.example.Error.No" && text == "not today" }
+}
+
+test "a signal is delivered only from the owner of the wanted name" {
+    let c = ready()?
+    let rule = c.add_match(Match { sender: PORTAL.clone(), interface: "org.example.I", member: "Gone" }, 0)?
+    let calls = sent(mut c)?
+    assert calls.len() == 3
+    assert calls[0].member == "AddMatch"
+    assert calls[1].member == "GetNameOwner"
+    assert calls[2].body[0].as_str() == .Some("type='signal',sender='org.example.Portal',interface='org.example.I',member='Gone'")
+    feed(mut c, answer(calls[0].serial, []), 3)?
+    feed(mut c, answer(calls[1].serial, [Value.string(":1.9")]), 4)?
+    feed(mut c, answer(calls[2].serial, []), 5)?
+    let gone = signal("/p", "org.example.I", "Gone", [])
+    gone.sender = ":1.66"
+    feed(mut c, gone, 5)?
+    assert c.next_event() is .None
+    gone.sender = ":1.9"
+    feed(mut c, gone, 6)?
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Signal { .. }
+    if event is .Signal { rules, .. } { assert rules.len() == 1 && rules[0] == rule }
+    // The name changes hands, which only the bus may tell.
+    let change = signal(BUS_PATH, BUS_NAME, "NameOwnerChanged", [Value.string(PORTAL), Value.string(":1.9"), Value.string(":1.77")])
+    change.sender = ":1.66"
+    feed(mut c, change, 7)?
+    feed(mut c, gone, 8)?
+    assert c.next_event() is .Some(.Signal { .. })
+    change.sender = BUS_NAME.clone()
+    feed(mut c, change, 9)?
+    feed(mut c, gone, 10)?
+    assert c.next_event() is .None
+    c.remove_match(rule, 0)?
+    let undone = sent(mut c)?
+    assert undone.len() == 2
+    assert undone[0].member == "RemoveMatch" && undone[1].member == "RemoveMatch"
+}
+
+test "a signal that two matches ask for names both" {
+    let c = ready()?
+    let one = c.add_match(Match { interface: "org.example.I" }, 0)?
+    let other = c.add_match(Match { path: "/q" }, 0)?
+    let two = c.add_match(Match { path_namespace: "/p" }, 0)?
+    assert one != two && other != one
+    let news = signal("/p/a", "org.example.I", "News", [])
+    news.sender = ":1.9"
+    feed(mut c, news, 5)?
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Signal { .. }
+    if event is .Signal { rules, .. } { assert rules.len() == 2 && rules[0] == one && rules[1] == two }
+    assert c.next_event() is .None
+}
+
+test "a match that the bus refuses is reported and gone" {
+    let c = ready()?
+    let rule = c.add_match(Match { sender: PORTAL.clone() }, 0)?
+    let calls = sent(mut c)?
+    feed(mut c, answer(calls[0].serial, []), 3)?
+    feed(mut c, answer(calls[1].serial, [Value.string(":1.9")]), 4)?
+    feed(mut c, too_many(calls[2].serial), 5)?
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Unmatched { .. }
+    if event is .Unmatched { rule: got, name, text } {
+        assert got == rule && name == ERROR_LIMITS_EXCEEDED && text == "too many"
+    }
+    // The owner of the name is not followed any more either.
+    let undone = sent(mut c)?
+    assert undone.len() == 1 && undone[0].body[0].as_str() == calls[0].body[0].as_str()
+    let late = signal("/p", "org.example.I", "Gone", [])
+    late.sender = ":1.9"
+    feed(mut c, late, 6)?
+    assert c.next_event() is .None
+}
+
+test "a match that the bus does not answer is reported, unless it was ended" {
+    let c = ready()?
+    let silent = c.add_match(Match { member: "Gone" }, 0)?
+    let ended = c.add_match(Match { member: "Gone" }, 0)?
+    c.remove_match(ended, 0)?
+    c.tick(CALL_TIMEOUT)
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Unmatched { .. }
+    if event is .Unmatched { rule, name, .. } { assert rule == silent && name == ERROR_NO_REPLY }
+    assert c.next_event() is .None
+    assert !c.is_closed()
+}
+
+test "a refused match does not end an equal one that the bus accepted" {
+    let c = ready()?
+    let wanted = Match { interface: "org.example.I" }
+    let first = c.add_match(wanted.clone(), 0)?
+    feed(mut c, answer(sent(mut c)?[0].serial, []), 2)?
+    let _ = c.add_match(wanted.clone(), 0)?
+    let ended = c.add_match(wanted, 0)?
+    let calls = sent(mut c)?
+    c.remove_match(ended, 0)?
+    for m in calls { feed(mut c, too_many(m.serial), 3)? }
+    assert c.next_event() is .Some(.Unmatched { .. })
+    assert sent(mut c)?.len() == 0
+    c.remove_match(first, 0)?
+    let undone = sent(mut c)?
+    assert undone.len() == 1 && undone[0].member == "RemoveMatch"
+}
+
+test "a match that ends before the bus accepts it is taken back afterwards" {
+    let c = ready()?
+    let rule = c.add_match(Match { member: "Gone" }, 0)?
+    let asked = sent(mut c)?
+    c.remove_match(rule, 0)?
+    assert sent(mut c)?.len() == 0
+    feed(mut c, answer(asked[0].serial, []), 2)?
+    let undone = sent(mut c)?
+    assert undone.len() == 1 && undone[0].member == "RemoveMatch"
+    assert undone[0].body[0].as_str() == asked[0].body[0].as_str()
+    assert c.next_event() is .None
+}
+
+fn owner_news(name: str) -> Match {
+    Match { sender: BUS_NAME.clone(), path: BUS_PATH.clone(), interface: BUS_NAME.clone(), member: "NameOwnerChanged", arg0: name.clone() }
+}
+
+test "a refused match leaves the caller's own match of the owner alone" {
+    let c = ready()?
+    let own = c.add_match(owner_news(PORTAL), 0)?
+    feed(mut c, answer(sent(mut c)?[0].serial, []), 2)?
+    let wanted = c.add_match(Match { sender: PORTAL.clone() }, 0)?
+    for m in sent(mut c)? { feed(mut c, too_many(m.serial), 3)? }
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Unmatched { .. }
+    if event is .Unmatched { rule, .. } { assert rule == wanted }
+    assert c.next_event() is .None
+    assert sent(mut c)?.len() == 0
+    c.remove_match(own, 0)?
+    assert sent(mut c)?.len() == 1
+}
+
+test "a match whose sender cannot be followed is refused" {
+    let c = ready()?
+    let one = c.add_match(Match { sender: PORTAL.clone(), member: "Gone" }, 0)?
+    let other = c.add_match(Match { sender: PORTAL.clone(), member: "Back" }, 0)?
+    let calls = sent(mut c)?
+    assert calls.len() == 4
+    feed(mut c, too_many(calls[0].serial), 2)?
+    for want in [one, other] {
+        let .Some(event) = c.next_event() else { fail Error.Closed }
+        assert event is .Unmatched { .. }
+        if event is .Unmatched { rule, name, .. } { assert rule == want && name == ERROR_LIMITS_EXCEEDED }
+    }
+    assert sent(mut c)?.len() == 0
+    // The bus accepts what cannot work.
+    feed(mut c, answer(calls[2].serial, []), 3)?
+    feed(mut c, answer(calls[3].serial, []), 4)?
+    let undone = sent(mut c)?
+    assert undone.len() == 2
+    assert undone[0].member == "RemoveMatch" && undone[0].body[0].as_str() == calls[2].body[0].as_str()
+    assert undone[1].member == "RemoveMatch" && undone[1].body[0].as_str() == calls[3].body[0].as_str()
+    assert c.next_event() is .None
+}
+
+test "only numbers that the caller got end a match" {
+    let c = ready()?
+    let rule = c.add_match(Match { sender: PORTAL.clone() }, 0)?
+    for m in sent(mut c)? { feed(mut c, answer(m.serial, [Value.string(":1.9")]), 2)? }
+    for id in 0..100u32 {
+        if id != rule { c.remove_match(id, 0)? }
+    }
+    assert sent(mut c)?.len() == 0
+    let news = signal("/p", "org.example.I", "News", [])
+    news.sender = ":1.9"
+    feed(mut c, news, 3)?
+    assert c.next_event() is .Some(.Signal { .. })
+}
+
+fn count(all: Vec<str>, one: str) -> u64 {
+    let n = 0u64
+    for each in all {
+        if each == one { n += 1 }
+    }
+    n
+}
+
+/// Answers the first request as a bus does, which counts matches with the same text in `has`. It
+/// refuses a match when `full`.
+fn serve(mut c: Connection, mut asked: Vec<Message>, mut has: Vec<str>, full: bool) fails { Error } {
+    let m = asked.remove(0) catch { std.NotFound => fail Error.Closed }
+    let text = if m.body.len() > 0 { m.body[0].as_str() ?? "" } else { "" }
+    if m.member == "AddMatch" {
+        if full { return feed(mut c, too_many(m.serial), 2)? }
+        has.push(text.clone())
+    } else if m.member == "RemoveMatch" {
+        // One that is not there would be the end of a match that someone still needs.
+        assert count(has, text) > 0
+        for i in 0..has.len() {
+            if has[i] != text { continue }
+            let _ = has.remove(i) catch { std.NotFound => fail Error.Closed }
+            break
+        }
+    }
+    feed(mut c, answer(m.serial, [Value.string(":1.9")]), 2)?
+}
+
+test "the bus has exactly the matches that are needed" (seed: u64, mut t: std.Tape) {
+    let c = ready()?
+    let kinds = [
+        Match { sender: "org.example.A" }
+        Match { sender: "org.example.A", member: "Gone" }
+        Match { sender: "org.example.B" }
+        Match { member: "Gone" }
+        owner_news("org.example.A")
+    ]
+    let live: Vec<u32> = []
+    let kind_of: Vec<u64> = []
+    let asked: Vec<Message> = []
+    let has: Vec<str> = []
+    for step in 0..60u64 {
+        // The last steps only answer.
+        let what = if step < 40 { t.draw<u8>() % 4 } else { 3u8 }
+        if what == 0 {
+            let kind = t.draw<u64>() % kinds.len()
+            live.push(c.add_match(kinds[kind].clone(), 0)?)
+            kind_of.push(kind)
+        } else if what == 1 && live.len() > 0 {
+            let at = t.draw<u64>() % live.len()
+            c.remove_match(live[at], 0)?
+            let _ = live.remove(at) catch { std.NotFound => fail Error.Closed }
+            let _ = kind_of.remove(at) catch { std.NotFound => fail Error.Closed }
+        } else {
+            for m in sent(mut c)? { asked.push(m.clone()) }
+            for _ in 0..4u64 {
+                if asked.len() > 0 { serve(mut c, mut asked, mut has, t.draw<u8>() % 4 == 0)? }
+            }
+        }
+        while c.next_event() is .Some(event) {
+            let .Unmatched { rule, .. } = event else { continue }
+            for i in 0..live.len() {
+                if live[i] != rule { continue }
+                let _ = live.remove(i) catch { std.NotFound => fail Error.Closed }
+                let _ = kind_of.remove(i) catch { std.NotFound => fail Error.Closed }
+                break
+            }
+        }
+    }
+    loop {
+        for m in sent(mut c)? { asked.push(m.clone()) }
+        if asked.len() == 0 { break }
+        serve(mut c, mut asked, mut has, false)?
+    }
+    let needed: Vec<str> = []
+    let followed: Vec<str> = []
+    for kind in kind_of {
+        needed.push(kinds[kind].rule())
+        let sender = kinds[kind].sender.clone()
+        if !sender.starts_with("org.example.") { continue }
+        // One match tells the owner to all that need to know it.
+        if count(followed, sender) > 0 { continue }
+        needed.push(owner_news(sender).rule())
+        followed.push(sender)
+    }
+    needed.sort()
+    has.sort()
+    assert has == needed
+    for rule in live { c.remove_match(rule, 0)? }
+    for m in sent(mut c)? { asked.push(m.clone()) }
+    while asked.len() > 0 { serve(mut c, mut asked, mut has, false)? }
+    assert has.len() == 0
+}
+
+test "a match cannot ask for one path and for all below another" {
+    let c = ready()?
+    let refused = try {
+        let _ = c.add_match(Match { path: "/a", path_namespace: "/a" }, 0)?
+        false
+    } catch { Error.Malformed { .. } => true, Error.TooBig { .. } | Error.Closed => false }
+    assert refused
+    assert c.take_output().len() == 0
+}
+
+fn calling(member: str, interface: str, move body: Vec<Value>) -> Message {
+    let m = method_call(":1.5", "/menu", interface, member, body)
+    m.sender = ":1.8"
+    m
+}
+
+fn exported() -> Connection fails { Error } {
+    let c = ready()?
+    c.export("/menu", Interface {
+        name: "org.example.Menu"
+        methods: [Method { name: "Click", takes: "i" }]
+        signals: [SignalSpec { name: "Changed", carries: "u" }]
+        properties: [Property { name: "Version", value: Value.Uint32(3) }]
+    })?
+    c
+}
+
+fn answered_with(mut c: Connection, m: Message) -> Message fails { Error } {
+    feed(mut c, m, 40)?
+    let out = sent(mut c)?
+    assert out.len() == 1
+    out[0].clone()
+}
+
+test "an exported object answers Introspect and Properties by itself" {
+    let c = exported()?
+    let xml = answered_with(mut c, calling("Introspect", INTROSPECTABLE, []))?
+    let text = xml.error_text()
+    assert text.contains("<interface name=\"org.example.Menu\">")
+    assert text.contains("<method name=\"Click\">\n      <arg type=\"i\" direction=\"in\"/>")
+    assert text.contains("<property name=\"Version\" type=\"u\" access=\"read\"/>")
+    for own in ["Get", "GetAll", "Set", "Introspect"] { assert text.contains("<method name=\"$own\">") }
+    assert text.contains("<method name=\"Ping\"/>")
+
+    let get = answered_with(mut c, calling("Get", PROPERTIES, [Value.string("org.example.Menu"), Value.string("Version")]))?
+    assert get.kind == .Return
+    assert get.body[0].as_u64() == .Some(3)
+    assert get.destination == ":1.8"
+    let all = answered_with(mut c, calling("GetAll", PROPERTIES, [Value.string("org.example.Menu")]))?
+    assert all.body[0].lookup("Version") is .Some(.Uint32(3))
+    let set = answered_with(mut c, calling("Set", PROPERTIES, [Value.string("org.example.Menu"), Value.string("Version"), Value.variant(Value.Uint32(1))]))?
+    assert set.error_name == ERROR_READ_ONLY
+    let ping = answered_with(mut c, calling("Ping", PEER, []))?
+    assert ping.kind == .Return
+
+    let root = calling("Introspect", INTROSPECTABLE, [])
+    root.path = "/"
+    let above = answered_with(mut c, root)?
+    assert above.error_text().contains("<node name=\"menu\"/>")
+}
+
+test "calls that nothing exports are refused by name" {
+    let c = exported()?
+    for (member, interface, path, error) in [
+        ("Click", "org.example.Menu", "/other", ERROR_UNKNOWN_OBJECT),
+        ("Click", "org.example.Other", "/menu", ERROR_UNKNOWN_INTERFACE),
+        ("Scroll", "org.example.Menu", "/menu", ERROR_UNKNOWN_METHOD),
+        ("Click", "org.example.Menu", "/menu", ERROR_INVALID_ARGS),
+    ] {
+        let m = calling(member, interface, [])
+        m.path = path.clone()
+        let got = answered_with(mut c, m)?
+        assert got.error_name == error
+    }
+}
+
+test "a call of an exported method reaches the caller, who replies" {
+    let c = exported()?
+    feed(mut c, calling("Click", "org.example.Menu", [Value.Int32(2)]), 41)?
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Call { .. }
+    if event is .Call { message } {
+        assert message.member == "Click"
+        c.reply(message, [], [])?
+    }
+    let out = sent(mut c)?
+    assert out[0].kind == .Return && out[0].reply_serial == 41
+}
+
+test "a new property value is announced once" {
+    let c = exported()?
+    c.set_property("/menu", "org.example.Menu", "Version", Value.Uint32(4))?
+    let out = sent(mut c)?
+    assert out.len() == 1
+    assert out[0].member == "PropertiesChanged"
+    c.set_property("/menu", "org.example.Menu", "Version", Value.Uint32(4))?
+    assert sent(mut c)?.len() == 0
+}
+
+fn start_values() -> Vec<Named> { [option("Title", Value.string("ok")), option("Any", Value.variant(Value.string("ok")))] }
+
+test "a property value that cannot be sent is refused and changes nothing" {
+    let c = ready()?
+    let start: Vec<Property> = [
+        Property { name: "Title", value: Value.string("ok") }
+        Property { name: "Any", value: Value.variant(Value.string("ok")) }
+    ]
+    c.export("/menu", Interface { name: "org.example.Menu", properties: start })?
+    let deep = Value.string("ok")
+    for _ in 0..70 { deep = Value.variant(deep.clone()) }
+    for bad in [option("Title", Value.string("a\u{0}b")), option("Any", deep)] {
+        let refused = try {
+            c.set_property("/menu", "org.example.Menu", bad.name, bad.value.clone())?
+            false
+        } catch { Error.Malformed { .. } | Error.TooBig { .. } => true, Error.Closed => false }
+        assert refused
+        let refused_too = try {
+            let property = Property { name: "Title", value: bad.value.clone() }
+            c.export("/menu", Interface { name: "org.example.Other", properties: [property] })?
+            false
+        } catch { Error.Malformed { .. } | Error.TooBig { .. } => true, Error.Closed => false }
+        assert refused_too
+    }
+    assert sent(mut c)?.len() == 0
+    let all = answered_with(mut c, calling("GetAll", PROPERTIES, [Value.string("")]))?
+    assert all.kind == .Return && all.body == [dictionary(start_values())]
+    assert !c.is_closed()
+}
+
+test "an answer that is too big for a message becomes an error" {
+    let c = ready()?
+    let long = "x"
+    for _ in 0..25 { long = "$long$long" }
+    let big: Vec<Property> = []
+    for name in ["One", "Two"] { big.push(Property { name: name.clone(), value: Value.string(long) }) }
+    c.export("/menu", Interface { name: "org.example.Menu", properties: big })?
+    let all = answered_with(mut c, calling("GetAll", PROPERTIES, [Value.string("org.example.Menu")]))?
+    assert all.kind == .Error && all.error_name == ERROR_FAILED
+    assert !c.is_closed()
+}
+
+test "a bus that passes no descriptors fails only the messages that have one" {
+    let c = Connection.with_fds(1000, 0)
+    let ask = method_call(PORTAL, "/p", "org.example.I", "M", [Value.Fd(0)])
+    ask.fds = [7]
+    let serial = c.call(ask, 0, 1000)?
+    let news = signal("/p", "org.example.I", "News", [Value.Fd(0)])
+    news.fds = [7]
+    let _ = c.send(news)?
+    let plain = c.call(method_call(PORTAL, "/p", "org.example.I", "N", []), 0, 1000)?
+    let _ = c.take_output()
+    let none: Vec<i32> = []
+    c.receive(std.bytes.of_str("OK 1234\r\nERROR\r\n"), none, 0)
+    let out = c.take_output()
+    // The two lines of the handshake, Hello and the call without a descriptor.
+    assert out.len() == 3
+    assert decode(out[2].bytes)?.message.serial == plain
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Failed { .. }
+    if event is .Failed { serial: got, name, .. } { assert got == serial && name == ERROR_NOT_SUPPORTED }
+    assert c.next_event() is .None && !c.is_closed()
+}
+
+test "descriptors go with the message that counts them" {
+    let c = ready()?
+    let serial = c.call(method_call(PORTAL, "/p", "org.example.I", "Open", []), 0, 1000)?
+    let _ = c.take_output()
+    let reply = answer(serial, [Value.Fd(0)])
+    reply.fds = [33]
+    let bytes = server_bytes(reply, 2)?
+    // The descriptor comes with the first byte, the rest of the message later.
+    let first: Vec<i32> = [33]
+    c.receive(bytes.view_of()[0..1], first, 0)
+    let none: Vec<i32> = []
+    c.receive(bytes.view_of()[1..bytes.len()], none, 0)
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Reply { .. }
+    if event is .Reply { message, .. } {
+        assert message.descriptor(message.body[0]) == .Some(33)
+    }
+    assert c.take_dropped().len() == 0
+}
+
+test "descriptors that nobody gets are given back for closing" {
+    let c = ready()?
+    let reply = answer(999, [Value.Fd(0)])
+    reply.fds = [21]
+    let bytes = server_bytes(reply, 2)?
+    let fds: Vec<i32> = [21]
+    c.receive(bytes, fds, 0)
+    let dropped = c.take_dropped()
+    assert dropped.len() == 1 && dropped[0] == 21
+    // A message that announces more than arrived breaks the connection.
+    let again: Vec<i32> = []
+    c.receive(bytes, again, 0)
+    assert c.is_closed()
+}
+
+test "signals and calls that find no place end nothing" {
+    let c = exported()?
+    let rule = c.add_match(Match { sender: PORTAL.clone(), member: "News" }, 0)?
+    for m in sent(mut c)? { feed(mut c, answer(m.serial, [Value.string(":1.9")]), 2)? }
+    let slow = c.call(method_call(PORTAL, "/p", "org.example.I", "M", []), 0, 1000)?
+    let _ = c.take_output()
+    let news = signal("/p", "org.example.I", "News", [])
+    news.sender = ":1.9"
+    let one = server_bytes(news, 3)?
+    let part: Vec<u8> = []
+    for _ in 0..64 { part.push_bytes(one) }
+    for _ in 0..256 { c.receive(part, [], 0) }
+    assert sent(mut c)?.len() == 0
+    // From here on there is no place.
+    feed(mut c, news, 4)?
+    feed(mut c, news, 5)?
+    feed(mut c, calling("Click", "org.example.Menu", [Value.Int32(2)]), 41)?
+    let refused = sent(mut c)?
+    assert refused.len() == 1 && refused[0].error_name == ERROR_LIMITS_EXCEEDED && refused[0].reply_serial == 41
+    // The connection still learns who has the name, and calls get their answers.
+    let change = signal(BUS_PATH, BUS_NAME, "NameOwnerChanged", [Value.string(PORTAL), Value.string(":1.9"), Value.string(":1.77")])
+    change.sender = BUS_NAME.clone()
+    feed(mut c, change, 6)?
+    let reply = Message { kind: .Return, reply_serial: slow, sender: ":1.77" }
+    feed(mut c, reply, 7)?
+    assert c.take_answer(slow) is .Some(.Reply { .. })
+    for _ in 0..16384 { assert c.next_event() is .Some(.Signal { .. }) }
+    assert c.next_event() is .Some(.Overflow)
+    assert c.next_event() is .None
+    feed(mut c, news, 8)?
+    assert c.next_event() is .None
+    news.sender = ":1.77"
+    feed(mut c, news, 9)?
+    let .Some(event) = c.next_event() else { fail Error.Closed }
+    assert event is .Signal { .. }
+    if event is .Signal { rules, .. } { assert rules.len() == 1 && rules[0] == rule }
+}
+
+/// A connection with one signal more than find a place, and that signal.
+fn full() -> (Connection, Message) fails { Error } {
+    let c = exported()?
+    let _ = c.add_match(Match { interface: "org.example.I" }, 0)?
+    let _ = c.take_output()
+    let news = signal("/p", "org.example.I", "News", [])
+    news.sender = ":1.9"
+    let one = server_bytes(news, 3)?
+    let part: Vec<u8> = []
+    for _ in 0..64 { part.push_bytes(one) }
+    for _ in 0..256 { c.receive(part, [], 0) }
+    feed(mut c, news, 4)?
+    (c, news)
+}
+
+/// Takes every event and returns how many of them are `Overflow`.
+fn marks(mut c: Connection) -> u64 {
+    let n = 0u64
+    while c.next_event() is .Some(event) {
+        if event is .Overflow { n += 1 }
+    }
+    n
+}
+
+test "one loss has one mark, whatever is taken before its turn" {
+    let (c, news) = full()?
+    let calls: Vec<u32> = []
+    for _ in 0..5u64 {
+        let serial = c.call(method_call(BUS_NAME, "/p", "org.example.I", "Ask", []), 0, 1000)?
+        calls.push(serial)
+        feed(mut c, answer(serial, []), 5)?
+        feed(mut c, news, 6)?
+    }
+    for serial in calls { assert c.take_answer(serial) is .Some(.Reply { .. }) }
+    assert marks(mut c) == 1
+}
+
+test "a lost call that wants no answer leaves a mark" {
+    let (c, _) = full()?
+    let serial = c.call(method_call(BUS_NAME, "/p", "org.example.I", "Ask", []), 0, 1000)?
+    let _ = c.take_output()
+    feed(mut c, answer(serial, []), 5)?
+    let silent = calling("Click", "org.example.Menu", [Value.Int32(2)])
+    silent.flags = NO_REPLY_EXPECTED
+    feed(mut c, silent, 6)?
+    assert c.take_output().len() == 0
+    assert marks(mut c) == 2
+}
+
+test "a match that cannot be written leaves nothing behind" {
+    let c = ready()?
+    assert (try c.add_match(Match { sender: PORTAL.clone(), arg0: "a\u{0}b" }, 0)) is .Err(Error.Malformed { .. })
+    assert c.take_output().len() == 0
+}
+
+test "closing fails every call that waits" {
+    let c = ready()?
+    let serial = c.call(method_call(PORTAL, "/p", "org.example.I", "M", []), 0, 1000)?
+    c.close("gone")
+    let .Some(first) = c.next_event() else { fail Error.Closed }
+    assert first is .Failed { .. }
+    if first is .Failed { serial: got, name, .. } { assert got == serial && name == ERROR_DISCONNECTED }
+    assert c.next_event() is .Some(.Closed { .. })
+}
+
+test "arbitrary bytes from the bus never trap" (seed: u64, mut t: std.Tape) {
+    let c = ready()?
+    c.export("/menu", Interface { name: "org.example.Menu", methods: [Method { name: "Click" }] })?
+    let _ = c.add_match(Match { sender: PORTAL.clone() }, 0)?
+    for _ in 0..4u64 {
+        let message = calling("Click", "org.example.Menu", [Value.string("a")])
+        let bytes = server_bytes(message, 9)?
+        for _ in 0..(t.draw<u8>() % 8) {
+            let at = t.draw<u64>() % bytes.len()
+            bytes[at] = t.draw<u8>()
+        }
+        bytes.push_bytes(t.bytes(40))
+        let cut = t.draw<u64>() % (bytes.len() + 1)
+        let none: Vec<i32> = []
+        c.receive(bytes.view_of()[0..cut], none, 0)
+    }
+    loop {
+        let .Some(_) = c.next_event() else { break }
+    }
+    assert c.take_output().len() < 100
+}
+
+test "arbitrary bytes in the handshake never trap" (seed: u64, mut t: std.Tape) {
+    let c = if t.draw<bool>() { Connection.with_fds(t.draw<u32>(), 0) } else { Connection.new(t.draw<u32>(), 0) }
+    let none: Vec<i32> = []
+    c.receive(t.bytes(300), none, 0)
+    assert c.take_output().len() < 100
+}

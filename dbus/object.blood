@@ -1,0 +1,122 @@
+/// Objects that we export, and what every object answers: Introspectable, Properties and Peer
+/// (chapter "Standard Interfaces").
+namespace dbus
+
+pub struct Method {
+    pub name: str
+    /// Signatures of the arguments and of the reply.
+    pub takes: str = ""
+    pub gives: str = ""
+}
+
+pub struct SignalSpec {
+    pub name: str
+    pub carries: str = ""
+}
+
+/// Others can read a property, not write it.
+pub struct Property {
+    pub name: str
+    pub value: Value
+}
+
+pub struct Interface {
+    pub name: str
+    pub methods: Vec<Method> = []
+    pub signals: Vec<SignalSpec> = []
+    pub properties: Vec<Property> = []
+}
+
+struct Object {
+    path: str
+    interfaces: Vec<Interface> = []
+}
+
+pub const PEER: str = "org.freedesktop.DBus.Peer"
+pub const INTROSPECTABLE: str = "org.freedesktop.DBus.Introspectable"
+pub const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+/// Whether the names and signatures of the interface are well formed.
+fn Interface.valid(i: Interface) -> bool {
+    if !valid_interface(i.name) { return false }
+    for m in i.methods {
+        if !valid_member(m.name) || !valid_signature(m.takes) || !valid_signature(m.gives) { return false }
+    }
+    for s in i.signals {
+        if !valid_member(s.name) || !valid_signature(s.carries) { return false }
+    }
+    for p in i.properties {
+        if !valid_member(p.name) || !single_type(p.value.signature()) { return false }
+    }
+    true
+}
+
+priv fn arguments(mut xml: str, signature: str, direction: str) {
+    let types = std.bytes.of_str(signature)
+    loop (at: u64 = 0) {
+        if at >= types.len() { break }
+        let .Some(end) = type_end(types, at, 0, 0) else { break }
+        xml.push("      <arg type=\"")
+        xml.push(signature[at..end])
+        xml.push("\"")
+        if !direction.is_empty() {
+            xml.push(" direction=\"")
+            xml.push(direction)
+            xml.push("\"")
+        }
+        xml.push("/>\n")
+        continue(end)
+    }
+}
+
+priv fn describe(mut xml: str, i: Interface) {
+    xml.push("  <interface name=\"${i.name}\">\n")
+    for m in i.methods {
+        xml.push("    <method name=\"${m.name}\">\n")
+        arguments(mut xml, m.takes, "in")
+        arguments(mut xml, m.gives, "out")
+        xml.push("    </method>\n")
+    }
+    for s in i.signals {
+        xml.push("    <signal name=\"${s.name}\">\n")
+        arguments(mut xml, s.carries, "")
+        xml.push("    </signal>\n")
+    }
+    for p in i.properties {
+        let signature = p.value.signature()
+        xml.push("    <property name=\"${p.name}\" type=\"$signature\" access=\"read\"/>\n")
+    }
+    xml.push("  </interface>\n")
+}
+
+/// The names of the nodes directly below `path`.
+priv fn children(objects: Vec<Object>, path: str) -> Vec<str> {
+    let prefix: str = if path == "/" { "/" } else { "$path/" }
+    let names: Vec<str> = []
+    for o in objects {
+        if !o.path.starts_with(prefix) || o.path.len() == prefix.len() { continue }
+        let rest: str = o.path[prefix.len()..o.path.len()].clone()
+        let parts = rest.split("/")
+        if parts.len() > 0 && !names.contains(parts[0]) { names.push(parts[0].clone()) }
+    }
+    names
+}
+
+/// What `Introspect` answers at `path`, or `.None` when nothing is there.
+fn introspect(objects: Vec<Object>, path: str) -> Option<str> {
+    let below = children(objects, path)
+    let xml = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n"
+    let here = false
+    for o in objects {
+        if o.path != path { continue }
+        here = true
+        for i in o.interfaces { describe(mut xml, i) }
+        xml.push("  <interface name=\"org.freedesktop.DBus.Properties\">\n    <method name=\"Get\">\n      <arg type=\"s\" direction=\"in\"/>\n      <arg type=\"s\" direction=\"in\"/>\n      <arg type=\"v\" direction=\"out\"/>\n    </method>\n    <method name=\"GetAll\">\n      <arg type=\"s\" direction=\"in\"/>\n      <arg type=\"a{sv}\" direction=\"out\"/>\n    </method>\n    <method name=\"Set\">\n      <arg type=\"s\" direction=\"in\"/>\n      <arg type=\"s\" direction=\"in\"/>\n      <arg type=\"v\" direction=\"in\"/>\n    </method>\n    <signal name=\"PropertiesChanged\">\n      <arg type=\"s\"/>\n      <arg type=\"a{sv}\"/>\n      <arg type=\"as\"/>\n    </signal>\n  </interface>\n")
+        xml.push("  <interface name=\"org.freedesktop.DBus.Introspectable\">\n    <method name=\"Introspect\">\n      <arg type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n")
+        xml.push("  <interface name=\"org.freedesktop.DBus.Peer\">\n    <method name=\"Ping\"/>\n  </interface>\n")
+    }
+    if !here && below.len() == 0 { return .None }
+    for name in below { xml.push("  <node name=\"$name\"/>\n") }
+    xml.push("</node>\n")
+    .Some(xml)
+}

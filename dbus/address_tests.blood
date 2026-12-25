@@ -1,0 +1,21 @@
+namespace dbus
+
+test "the local sockets of an address list are found in order" {
+    let got = socket_names("tcp:host=a,port=1;unix:abstract=/tmp/x%3by,guid=00;unix:guid=1,path=/run/user/1000/bus;unix:tmpdir=/tmp")
+    assert got.len() == 2
+    assert got[0].abstract && got[0].name == std.bytes.of_str("/tmp/x;y")
+    assert !got[1].abstract && got[1].name == std.bytes.of_str("/run/user/1000/bus")
+}
+
+test "broken escapes name no socket" {
+    assert socket_names("unix:path=/a%2").len() == 0
+    assert socket_names("unix:path=%zz").len() == 0
+    assert socket_names("unix:path=").len() == 0
+    assert socket_names("autolaunch:").len() == 0
+}
+
+test "no address traps the reader" (seed: u64, mut t: std.Tape) {
+    let text = t.utf8(60)
+    let got = socket_names("unix:path=$text;unix:abstract=$text")
+    assert got.len() <= text.len() + 2
+}

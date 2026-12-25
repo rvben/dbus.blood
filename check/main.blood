@@ -1,0 +1,137 @@
+/// Offers an object on the session bus until its method `Stop` is called, and tries the client side
+/// against the bus first. Prints a line for whatever has worked.
+namespace check
+
+priv const NAME: str = "org.example.Check"
+priv const PATH: str = "/org/example/Check"
+/// One of each basic type, a dictionary, a struct, an array of bytes and a variant.
+priv const EVERYTHING: str = "ybnqiuxtdsoga{sv}(is)ayv"
+/// Big enough to arrive in many pieces.
+priv const LARGE: u64 = 3000000
+
+priv struct Wrong { what: str }
+
+priv fn expect(right: bool, what: str) needs { std.sys.Stdio } fails { Wrong, std.sys.IoError } {
+    if !right { fail Wrong { what: what.clone() } }
+    std.sys.Stdio.write_out("ok: $what\n")?
+}
+
+priv fn offered() -> dbus.Interface {
+    dbus.Interface {
+        name: NAME.clone()
+        methods: [
+            dbus.Method { name: "Echo", takes: EVERYTHING.clone(), gives: EVERYTHING.clone() }
+            dbus.Method { name: "EchoBytes", takes: "ay", gives: "ay" }
+            dbus.Method { name: "Refuse" }
+            dbus.Method { name: "Ring", takes: "s" }
+            dbus.Method { name: "Stop" }
+        ]
+        signals: [dbus.SignalSpec { name: "Rang", carries: "su" }]
+        properties: [
+            dbus.Property { name: "Rings", value: dbus.Value.Uint32(0u32) }
+            dbus.Property { name: "Label", value: dbus.Value.string("a bell") }
+        ]
+    }
+}
+
+/// Answers what others ask, until one asks to stop.
+priv fn serve(mut bus: dbus.io.Bus) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { dbus.Error, std.sys.IoError } {
+    let rings = 0u32
+    loop {
+        let .Some(event) = bus.next_event(.None)? else { break }
+        let .Call { message: call } = event else { continue }
+        match call.member {
+            "Echo" | "EchoBytes" => bus.link.reply(call, call.body.clone(), [])?,
+            "Refuse" => bus.link.reply_error(call, "org.example.Check.Error.Refused", "not today")?,
+            "Ring" => {
+                rings += 1
+                let who = call.body[0].clone()
+                let _ = bus.link.send(dbus.signal(PATH, NAME, "Rang", [who, dbus.Value.Uint32(rings)]))?
+                bus.link.set_property(PATH, NAME, "Rings", dbus.Value.Uint32(rings))?
+                bus.link.reply(call, [], [])?
+            }
+            _ => {
+                bus.link.reply(call, [], [])?
+                // Sends the answer.
+                bus.step(.Some(0u64))?
+                break
+            }
+        }
+    }
+}
+
+/// Calls of the bus itself, a signal that it sends, and a large message to ourselves.
+priv fn client_side(mut bus: dbus.io.Bus) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Wrong, dbus.Error, dbus.io.BusError, std.sys.IoError } {
+    let rule = bus.link.add_match(dbus.Match { sender: dbus.BUS_NAME.clone(), member: "NameOwnerChanged", arg0: NAME.clone() }, std.sys.Clock.now())?
+    let request = bus.link.request_name(NAME, 4u32, std.sys.Clock.now())?
+    let got = false
+    let told = false
+    let until = std.sys.Clock.now() + 5000000000
+    loop {
+        if got && told { break }
+        let .Some(event) = bus.next_event(.Some(until))? else { break }
+        match event {
+            .Reply { serial, message } => { if serial == request { got = message.arg(0) == .Some(dbus.Value.Uint32(1u32)) } }
+            .Signal { rules, message } => {
+                told = rules == [rule] && message.arg(2) == .Some(dbus.Value.string(bus.link.unique))
+            }
+            _ => {}
+        }
+    }
+    expect(got, "the bus gives us the name")?
+    expect(told, "the bus tells who has the name")?
+
+    let refused: str = try {
+        let _ = bus.call(dbus.method_call(dbus.BUS_NAME, dbus.BUS_PATH, dbus.BUS_NAME, "NoSuchMethod", []))?
+        ""
+    } catch {
+        dbus.io.BusError.Refused { name, .. } => name.clone(),
+        _ => ?
+    }
+    expect(refused == dbus.ERROR_UNKNOWN_METHOD, "an unknown method is refused by name")?
+
+    let bytes: Vec<u8> = []
+    for i in 0..LARGE { bytes.push((i % 251).to_u8()) }
+    let sent = bus.link.call(dbus.method_call(NAME, PATH, NAME, "EchoBytes", [dbus.Value.Bytes(bytes.clone())]), std.sys.Clock.now(), dbus.CALL_TIMEOUT)?
+    let same = false
+    loop {
+        let .Some(event) = bus.next_event(.Some(std.sys.Clock.now() + 20000000000))? else { break }
+        match event {
+            .Call { message: call } => bus.link.reply(call, call.body.clone(), [])?,
+            .Reply { serial, message } => {
+                if serial != sent { continue }
+                same = message.body[0].as_bytes() == .Some(bytes)
+                break
+            }
+            .Failed { serial, .. } => { if serial == sent { break } }
+            _ => {}
+        }
+    }
+    expect(same, "a message of $LARGE bytes arrives whole")?
+}
+
+fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix } {
+    try {
+        let bus = dbus.io.Bus.session()?
+        defer bus.close()
+        bus.link.export(PATH, offered())?
+        client_side(mut bus)?
+        std.sys.Stdio.write_out("serving\n")?
+        serve(mut bus)?
+        std.sys.Stdio.write_out("stopped\n")?
+        0
+    } catch {
+        Wrong { what } => failed("not so: $what"),
+        dbus.io.BusError.NoBus { why } => failed("no bus: $why"),
+        dbus.io.BusError.Refused { name, text } => failed("$name: $text"),
+        dbus.Error.Malformed { what } => failed("the message is wrong: $what"),
+        dbus.Error.TooBig { what } => failed("the message is too big: $what"),
+        dbus.Error.Closed => failed("the connection ended"),
+        std.sys.IoError { path, .. } => failed("the socket failed: $path"),
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("check: $why")
+    1
+}

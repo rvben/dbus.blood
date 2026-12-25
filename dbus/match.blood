@@ -1,0 +1,70 @@
+/// Which signals are wanted (chapter "Message Bus", section "Match Rules").
+namespace dbus
+
+/// The empty text stands for "any". The bus knows more keys than these.
+pub struct Match {
+    /// A unique or a well-known bus name.
+    pub sender: str = ""
+    pub interface: str = ""
+    pub member: str = ""
+    pub path: str = ""
+    /// This path and all below it. Cannot go together with `path`.
+    pub path_namespace: str = ""
+    /// The first argument, when it is text.
+    pub arg0: str = ""
+}
+
+priv fn quoted(mut rule: str, key: str, value: str) {
+    if value.is_empty() { return }
+    rule.push(",")
+    rule.push(key)
+    rule.push("='")
+    // An apostrophe ends the quotation, is written behind a backslash and starts it again.
+    let escaped = value.replace("'", "'\\''")
+    rule.push(escaped)
+    rule.push("'")
+}
+
+/// The rule as the bus reads it.
+pub fn Match.rule(m: Match) -> str {
+    let rule = "type='signal'"
+    quoted(mut rule, "sender", m.sender)
+    quoted(mut rule, "interface", m.interface)
+    quoted(mut rule, "member", m.member)
+    quoted(mut rule, "path", m.path)
+    quoted(mut rule, "path_namespace", m.path_namespace)
+    quoted(mut rule, "arg0", m.arg0)
+    rule
+}
+
+/// Whether the names of the rule are well formed and may go together.
+fn Match.valid(m: Match) -> bool {
+    (m.sender.is_empty() || valid_bus_name(m.sender))
+        && (m.interface.is_empty() || valid_interface(m.interface))
+        && (m.member.is_empty() || valid_member(m.member))
+        && (m.path.is_empty() || valid_path(m.path))
+        && (m.path_namespace.is_empty() || (m.path.is_empty() && valid_path(m.path_namespace)))
+        && m.arg0.len() <= 4096 && !m.arg0.contains("\u{0}")
+}
+
+priv fn below(path: str, root: str) -> bool {
+    if path == root || root == "/" { return true }
+    path.starts_with("$root/")
+}
+
+/// Whether `signal` is what the rule asks for. `owner` is the unique name that has the rule's sender
+/// now, or the sender itself.
+fn Match.accepts(m: Match, signal: Message, owner: str) -> bool {
+    if signal.kind != .Signal { return false }
+    if !m.sender.is_empty() && signal.sender != owner { return false }
+    if !m.interface.is_empty() && signal.interface != m.interface { return false }
+    if !m.member.is_empty() && signal.member != m.member { return false }
+    if !m.path.is_empty() && signal.path != m.path { return false }
+    if !m.path_namespace.is_empty() && !below(signal.path, m.path_namespace) { return false }
+    if !m.arg0.is_empty() {
+        let .Some(first) = signal.arg(0) else { return false }
+        let .Str(s) = first else { return false }
+        if s != m.arg0 { return false }
+    }
+    true
+}

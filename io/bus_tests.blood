@@ -1,0 +1,107 @@
+namespace dbus.io
+
+fn wire(m: dbus.Message, serial: u32) -> Vec<u8> fails { dbus.Error } {
+    let own = m.clone()
+    own.serial = serial
+    own.encode()?
+}
+
+/// A connection that is past the handshake and has its name, and the end of the bus.
+fn paired() -> (Bus, std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Unix } fails { dbus.Error, std.sys.IoError } {
+    let link = dbus.Connection.new(1000, 0)
+    let _ = link.take_output()
+    link.receive(std.bytes.of_str("OK 1234\r\n"), [], 0)
+    let _ = link.take_output()
+    let hello = dbus.Message { kind: .Return, reply_serial: 1, sender: dbus.BUS_NAME.clone(), body: [dbus.Value.string(":1.5")] }
+    link.receive(wire(hello, 1)?, [], 0)
+    let _ = link.next_event()
+    let (socket, server) = std.sys.Unix.pair()?
+    let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move socket); std.sys.Net.close_quiet(move server); fail e } }
+    let bus = Bus { socket, poller, link }
+    std.sys.Poll.register_fd(mut bus.poller, bus.socket.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch {
+        e => { bus.close(); std.sys.Net.close_quiet(move server); fail e }
+    }
+    (bus, server)
+}
+
+fn ask() -> dbus.Message { dbus.method_call("org.example.S", "/p", "org.example.I", "M", []) }
+
+test "a refused call fails once" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Clock.Live } {
+        let (bus, server) = paired()?
+        defer bus.close()
+        defer std.sys.Net.close_quiet(move server)
+        let error = dbus.Message { kind: .Error, reply_serial: 2, sender: ":1.9", error_name: "org.example.Error.No" }
+        std.sys.Net.send(server, wire(error, 2)?)?
+        let refused: str = try {
+            let _ = bus.call(ask())?
+            ""
+        } catch { BusError.Refused { name, .. } => name.clone(), BusError.NoBus { .. } => "no bus", _ => ? }
+        assert refused == "org.example.Error.No"
+        assert bus.next_event(.Some(0))? is .None
+    }
+}
+
+test "what is queued is written before the end" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Clock.Live } {
+        let (bus, server) = paired()?
+        defer std.sys.Net.close_quiet(move server)
+        let _ = bus.link.send(dbus.signal("/p", "org.example.I", "Bye", [])) catch { e => { bus.close(); fail e } }
+        bus.close()
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(server, mut got, 4096)? > 0
+        assert dbus.decode(got.view_of())?.message.member == "Bye"
+    }
+}
+
+test "a time that has passed still writes and reads" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Clock.Live } {
+        let (bus, server) = paired()?
+        defer bus.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = bus.link.call(ask(), std.sys.Clock.now(), dbus.CALL_TIMEOUT)?
+        std.sys.Net.send(server, wire(dbus.Message { kind: .Return, reply_serial: 2, sender: ":1.9" }, 2)?)?
+        assert bus.next_event(.Some(0))? is .Some(.Reply { .. })
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(server, mut got, 4096)? > 0
+        assert dbus.decode(got.view_of())?.message.member == "M"
+        assert bus.next_event(.Some(0))? is .None
+    }
+}
+
+test "the events of a connection that was closed are handed out" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Clock.Live } {
+        let (bus, server) = paired()?
+        defer bus.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = bus.link.call(ask(), std.sys.Clock.now(), dbus.CALL_TIMEOUT)?
+        bus.link.close("done")
+        assert bus.next_event(.None)? is .Some(.Failed { .. })
+        assert bus.next_event(.None)? is .Some(.Closed { .. })
+        assert bus.next_event(.None)? is .None
+    }
+}
+
+test "a call gets its answer however many signals come first" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Unix.Live, std.sys.Clock.Live } {
+        let (bus, server) = paired()?
+        defer bus.close()
+        defer std.sys.Net.close_quiet(move server)
+        let _ = bus.link.add_match(dbus.Match { interface: "org.example.I" }, std.sys.Clock.now())?
+        let news = dbus.signal("/p", "org.example.I", "News", [])
+        news.sender = ":1.9"
+        let one = wire(news, 9)?
+        let part: Vec<u8> = []
+        for _ in 0..64 { part.push_bytes(one) }
+        for _ in 0..260 {
+            std.sys.Net.send(server, part)?
+            bus.step(.Some(0))?
+        }
+        std.sys.Net.send(server, wire(dbus.Message { kind: .Return, reply_serial: 3, sender: ":1.9" }, 10)?)?
+        assert bus.call(ask())?.reply_serial == 3
+        for _ in 0..16384 { assert bus.next_event(.Some(0))? is .Some(.Signal { .. }) }
+        assert bus.next_event(.Some(0))? is .Some(.Overflow)
+        assert bus.next_event(.Some(0))? is .None
+        assert !bus.link.is_closed()
+    }
+}

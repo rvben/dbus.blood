@@ -1,0 +1,57 @@
+/// The forms of bus names, interface names, member names and object paths.
+namespace dbus
+
+priv const MAX_NAME: u64 = 255
+
+priv fn is_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Elements with a period between them. `digit_first` allows an element to start with a digit.
+priv fn elements(bytes: [u8], from: u64, least: u64, hyphen: bool, digit_first: bool) -> bool {
+    loop (i: u64 = from, start: u64 = from, count: u64 = 1) {
+        if i == bytes.len() { break i > start && count >= least }
+        let c = bytes[i]
+        if c == '.' {
+            if i == start { break false }
+            continue(i + 1, i + 1, count + 1)
+        }
+        let fine = is_letter(c) || (hyphen && c == '-') || (is_digit(c) && (digit_first || i > start))
+        if !fine { break false }
+        continue(i + 1, start, count)
+    }
+}
+
+pub fn valid_interface(s: str) -> bool {
+    s.len() <= MAX_NAME && elements(std.bytes.of_str(s), 0, 2, false, false)
+}
+
+pub fn valid_member(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_NAME || s.contains(".") { return false }
+    elements(std.bytes.of_str(s), 0, 1, false, false)
+}
+
+/// A unique name such as `:1.42` or a well-known name such as `org.example.App`.
+pub fn valid_bus_name(s: str) -> bool {
+    if s.len() > MAX_NAME { return false }
+    if s.starts_with(":") { return elements(std.bytes.of_str(s), 1, 2, true, true) }
+    elements(std.bytes.of_str(s), 0, 2, true, false)
+}
+
+pub fn valid_path(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || b[0] != '/' { return false }
+    if b.len() == 1 { return true }
+    loop (i: u64 = 1, start: u64 = 1) {
+        if i == b.len() { break i > start }
+        let c = b[i]
+        if c == '/' {
+            if i == start { break false }
+            continue(i + 1, i + 1)
+        }
+        if !(is_letter(c) || is_digit(c)) { break false }
+        continue(i + 1, start)
+    }
+}

@@ -1,0 +1,261 @@
+/// Messages (chapter "Message Protocol" of the specification).
+namespace dbus
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Call
+    Return
+    Error
+    Signal
+    /// A type that a later version of the specification may add. Such a message is ignored.
+    Unknown
+}
+
+pub const NO_REPLY_EXPECTED: u8 = 1
+pub const NO_AUTO_START: u8 = 2
+pub const ALLOW_INTERACTIVE_AUTHORIZATION: u8 = 4
+
+pub struct Message {
+    pub kind: Kind
+    pub flags: u8 = 0
+    pub serial: u32 = 0
+    /// 0 when the message answers no call.
+    pub reply_serial: u32 = 0
+    /// The empty text stands for a header field that the message does not have.
+    pub path: str = ""
+    pub interface: str = ""
+    pub member: str = ""
+    pub error_name: str = ""
+    pub destination: str = ""
+    pub sender: str = ""
+    pub body: Vec<Value> = []
+    /// The descriptors that travel with the message. `Value.Fd` is a place in this list. Those of a
+    /// received message belong to whoever takes the message.
+    pub fds: Vec<i32> = []
+}
+
+/// More descriptors in one message than this are refused.
+pub const MAX_FDS: u64 = 16
+
+pub fn method_call(destination: str, path: str, interface: str, member: str, move body: Vec<Value>) -> Message {
+    Message {
+        kind: .Call
+        destination: destination.clone()
+        path: path.clone()
+        interface: interface.clone()
+        member: member.clone()
+        body
+    }
+}
+
+pub fn signal(path: str, interface: str, member: str, move body: Vec<Value>) -> Message {
+    Message { kind: .Signal, path: path.clone(), interface: interface.clone(), member: member.clone(), body }
+}
+
+/// The descriptor that `value` stands for.
+pub fn Message.descriptor(m: Message, value: Value) -> Option<i32> {
+    match value {
+        .Fd(index) => m.fds.get_cloned(index.to_u64()),
+        .Variant(inner) => Message.descriptor(m, Box.view(inner)),
+        _ => .None,
+    }
+}
+
+/// The argument at `i`.
+pub fn Message.arg(m: Message, i: u64) -> Option<Value> { m.body.get_cloned(i) }
+
+/// The text of an error message, which is its first argument by convention.
+pub fn Message.error_text(m: Message) -> str {
+    let .Some(first) = m.arg(0) else { return "" }
+    first.as_str() ?? ""
+}
+
+priv fn kind_code(k: Kind) -> u8 {
+    match k {
+        .Call => 1u8,
+        .Return => 2u8,
+        .Error => 3u8,
+        .Signal => 4u8,
+        .Unknown => 0u8,
+    }
+}
+
+priv fn kind_of(code: u8) -> Kind {
+    if code == 1 { return .Call }
+    if code == 2 { return .Return }
+    if code == 3 { return .Error }
+    if code == 4 { return .Signal }
+    .Unknown
+}
+
+priv const FIELD_PATH: u8 = 1
+priv const FIELD_INTERFACE: u8 = 2
+priv const FIELD_MEMBER: u8 = 3
+priv const FIELD_ERROR_NAME: u8 = 4
+priv const FIELD_REPLY_SERIAL: u8 = 5
+priv const FIELD_DESTINATION: u8 = 6
+priv const FIELD_SENDER: u8 = 7
+priv const FIELD_SIGNATURE: u8 = 8
+priv const FIELD_UNIX_FDS: u8 = 9
+
+/// Whether the fields that the message has are well formed and those that its kind needs are there.
+priv fn check(m: Message) fails { Error } {
+    if m.serial == 0 { fail .Malformed { what: "serial 0" } }
+    if !m.path.is_empty() && !valid_path(m.path) { fail .Malformed { what: "path" } }
+    if !m.interface.is_empty() && !valid_interface(m.interface) { fail .Malformed { what: "interface name" } }
+    if !m.member.is_empty() && !valid_member(m.member) { fail .Malformed { what: "member name" } }
+    if !m.error_name.is_empty() && !valid_interface(m.error_name) { fail .Malformed { what: "error name" } }
+    if !m.destination.is_empty() && !valid_bus_name(m.destination) { fail .Malformed { what: "destination" } }
+    if !m.sender.is_empty() && !valid_bus_name(m.sender) { fail .Malformed { what: "sender" } }
+    if m.fds.len() > MAX_FDS { fail .TooBig { what: "descriptors" } }
+    let complete = match m.kind {
+        .Call => !m.path.is_empty() && !m.member.is_empty(),
+        .Return => m.reply_serial != 0,
+        .Error => m.reply_serial != 0 && !m.error_name.is_empty(),
+        .Signal => !m.path.is_empty() && !m.interface.is_empty() && !m.member.is_empty(),
+        .Unknown => true,
+    }
+    if !complete { fail .Malformed { what: "a header field is missing" } }
+}
+
+priv fn field(mut fields: Vec<Value>, code: u8, move value: Value) {
+    let both: Vec<Value> = [Value.Byte(code), Value.variant(value)]
+    fields.push(Value.Struct(both))
+}
+
+/// The bytes of the message. `serial` of the message must be set.
+pub fn Message.encode(m: Message) -> Vec<u8> fails { Error } {
+    check(m)?
+    if m.kind == .Unknown { fail .Malformed { what: "message type" } }
+    let signature = signature_of(m.body)
+    if !valid_signature(signature) { fail .Malformed { what: "body signature" } }
+    let body: Vec<u8> = []
+    for v in m.body { put(mut body, v, 0)? }
+
+    let fields: Vec<Value> = []
+    if !m.path.is_empty() { field(mut fields, FIELD_PATH, Value.object_path(m.path)) }
+    if !m.interface.is_empty() { field(mut fields, FIELD_INTERFACE, Value.string(m.interface)) }
+    if !m.member.is_empty() { field(mut fields, FIELD_MEMBER, Value.string(m.member)) }
+    if !m.error_name.is_empty() { field(mut fields, FIELD_ERROR_NAME, Value.string(m.error_name)) }
+    if m.reply_serial != 0 { field(mut fields, FIELD_REPLY_SERIAL, Value.Uint32(m.reply_serial)) }
+    if !m.destination.is_empty() { field(mut fields, FIELD_DESTINATION, Value.string(m.destination)) }
+    if !m.sender.is_empty() { field(mut fields, FIELD_SENDER, Value.string(m.sender)) }
+    if !signature.is_empty() { field(mut fields, FIELD_SIGNATURE, Value.Signature(signature.clone())) }
+    if m.fds.len() > 0 { field(mut fields, FIELD_UNIX_FDS, Value.Uint32(m.fds.len().to_u32())) }
+
+    let out: Vec<u8> = ['l', kind_code(m.kind), m.flags, 1u8]
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(m.serial)
+    put(mut out, Value.array("(yv)", fields), 0)?
+    loop {
+        if out.len() % 8 == 0 { break }
+        out.push_byte(0)
+    }
+    if out.len() + body.len() > MAX_MESSAGE { fail .TooBig { what: "message" } }
+    out.push_bytes(body)
+    out
+}
+
+/// How long the message is that starts with `bytes`, or `.None` while less than its fixed header has
+/// arrived.
+pub fn frame_length(bytes: [u8]) -> Option<u64> fails { Error } {
+    if bytes.len() < 16 { return .None }
+    let big = if bytes[0] == 'B' {
+        true
+    } else if bytes[0] == 'l' {
+        false
+    } else {
+        fail .Malformed { what: "byte order" }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(_) = r.skip(4) else { return .None }
+    let body = take_u32(mut r, big)?.to_u64()
+    let .Some(_) = r.skip(4) else { return .None }
+    let fields = take_u32(mut r, big)?.to_u64()
+    if fields > MAX_ARRAY || body > MAX_MESSAGE { fail .TooBig { what: "message" } }
+    let total = (16 + fields + 7) / 8 * 8 + body
+    if total > MAX_MESSAGE { fail .TooBig { what: "message" } }
+    .Some(total)
+}
+
+/// A message that was read, and how many descriptors belong to it. Its own list of them is empty: they
+/// do not come with the bytes.
+pub struct Decoded {
+    pub message: Message
+    pub unix_fds: u64
+}
+
+/// Reads one whole message, of the length that `frame_length` gives.
+pub fn decode(bytes: [u8]) -> Decoded fails { Error } {
+    let .Some(total) = frame_length(bytes)? else { fail .Malformed { what: "too short" } }
+    if total != bytes.len() { fail .Malformed { what: "length" } }
+    let big = bytes[0] == 'B'
+    if bytes[3] != 1 { fail .Malformed { what: "protocol version" } }
+    let kind = kind_of(bytes[1])
+    if bytes[1] == 0 { fail .Malformed { what: "message type 0" } }
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(_) = r.skip(4) else { fail .Malformed { what: "too short" } }
+    let body_length = take_u32(mut r, big)?.to_u64()
+    let serial = take_u32(mut r, big)?
+    let header = std.bytes.of_str("a(yv)")
+    let fields = take(mut r, big, header, 0, 0)?
+    skip_padding(mut r, 8)?
+    if r.remaining() != body_length { fail .Malformed { what: "body length" } }
+
+    let m = Message { kind, flags: bytes[2], serial }
+    let signature = ""
+    let unix_fds: u64 = 0
+    let seen: Vec<bool> = [false, false, false, false, false, false, false, false, false, false]
+    for f in fields.as_items() ?? [] {
+        let parts = f.as_items() ?? []
+        if parts.len() != 2 { fail .Malformed { what: "header field" } }
+        let code = parts[0].as_u64() ?? 0
+        let .Variant(boxed) = parts[1].clone() else { fail .Malformed { what: "header field" } }
+        let value = Box.view(boxed)
+        if code == 0 { fail .Malformed { what: "header field 0" } }
+        // Fields of a later version of the specification are ignored.
+        if code > 9 { continue }
+        if seen[code] { fail .Malformed { what: "header field twice" } }
+        seen[code] = true
+        if code == FIELD_PATH.to_u64() {
+            let .Path(s) = value else { fail .Malformed { what: "type of a header field" } }
+            m.path = s.clone()
+        } else if code == FIELD_REPLY_SERIAL.to_u64() {
+            let .Uint32(x) = value else { fail .Malformed { what: "type of a header field" } }
+            if x == 0 { fail .Malformed { what: "reply serial 0" } }
+            m.reply_serial = x
+        } else if code == FIELD_UNIX_FDS.to_u64() {
+            let .Uint32(x) = value else { fail .Malformed { what: "type of a header field" } }
+            if x.to_u64() > MAX_FDS { fail .TooBig { what: "descriptors" } }
+            unix_fds = x.to_u64()
+        } else if code == FIELD_SIGNATURE.to_u64() {
+            let .Signature(s) = value else { fail .Malformed { what: "type of a header field" } }
+            signature = s.clone()
+        } else {
+            let .Str(s) = value else { fail .Malformed { what: "type of a header field" } }
+            if s.is_empty() { fail .Malformed { what: "empty header field" } }
+            if code == FIELD_INTERFACE.to_u64() {
+                m.interface = s.clone()
+            } else if code == FIELD_MEMBER.to_u64() {
+                m.member = s.clone()
+            } else if code == FIELD_ERROR_NAME.to_u64() {
+                m.error_name = s.clone()
+            } else if code == FIELD_DESTINATION.to_u64() {
+                m.destination = s.clone()
+            } else {
+                m.sender = s.clone()
+            }
+        }
+    }
+    check(m)?
+
+    let types = std.bytes.of_str(signature)
+    loop (at: u64 = 0) {
+        if at >= types.len() { break }
+        m.body.push(take(mut r, big, types, at, 0)?)
+        let .Some(next) = type_end(types, at, 0, 0) else { fail .Malformed { what: "signature" } }
+        continue(next)
+    }
+    if r.remaining() != 0 { fail .Malformed { what: "body is longer than its signature" } }
+    Decoded { message: m, unix_fds }
+}

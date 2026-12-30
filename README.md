@@ -85,7 +85,8 @@ both with a socket of your own: see `Connection.with_fds` and `socket_names`.
 
 `make check` runs the lints and the tests, and refuses I/O in `dbus`. `make fuzz` gives hostile bytes to everything that
 reads what a bus sends. `make bus` starts a bus of its own and has `gdbus`, `busctl` and `dbus-send` use an object of
-ours. `make installed` runs the example with the published version and the commands above.
+ours. It checks empty and binary byte arrays, method errors, signals and properties,
+including the state after a rejected call. `make installed` runs the example with the published version and the commands above.
 
 Written from the [D-Bus specification](https://dbus.freedesktop.org/doc/dbus-specification.html).
 

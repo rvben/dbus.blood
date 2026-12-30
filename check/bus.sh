@@ -65,10 +65,18 @@ same "every type survives a call from GLib" \
 same "a call from systemd" \
     'ay 3 1 2 3' \
     "$(busctl --user call $name $path $name EchoBytes ay 3 1 2 3 2>&1 || true)"
+same "an empty byte array from systemd" \
+    'ay 0' "$(busctl --user call $name $path $name EchoBytes ay 0 2>&1 || true)"
+same "binary data including NUL survives a GLib round trip" \
+    '([byte 0x00, 0x80, 0xff, 0x00],)' "$(call $name.EchoBytes '[byte 0, 128, 255, 0]')"
 holds "an error keeps its name and text" \
     "GDBus.Error:org.example.Check.Error.Refused: not today" "$(call $name.Refuse)"
-holds "wrong arguments are refused" \
-    "org.freedesktop.DBus.Error.InvalidArgs" "$(busctl --user call $name $path $name Ring u 1 2>&1 || true; dbus-send --session --print-reply --dest=$name $path $name.Ring uint32:1 2>&1 || true)"
+holds "wrong arguments from dbus-send are refused" \
+    "org.freedesktop.DBus.Error.InvalidArgs" "$(dbus-send --session --print-reply --dest=$name $path $name.Ring uint32:1 2>&1 || true)"
+holds "an unknown method is refused" \
+    "org.freedesktop.DBus.Error.UnknownMethod" "$(dbus-send --session --print-reply --dest=$name $path $name.NoSuchMethod 2>&1 || true)"
+same "the service still answers systemd after rejected calls" \
+    'u 0' "$(busctl --user get-property $name $path $name Rings 2>&1 || true)"
 holds "an unknown object is refused" \
     "org.freedesktop.DBus.Error.UnknownObject" "$(dbus-send --session --print-reply --dest=$name /elsewhere $name.Ring string:x 2>&1 || true)"
 

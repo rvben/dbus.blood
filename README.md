@@ -93,6 +93,19 @@ Written from the [D-Bus specification](https://dbus.freedesktop.org/doc/dbus-spe
 Blood is pre-alpha and changes between releases. Tested with 0.0.21 and 0.0.23 on Linux (x86-64), and nobody outside
 this project has reviewed this code.
 
+## Try another compiler
+
+From the repository root, run the checks and [example](example/main.blood)
+with a specific Blood executable. Use an absolute path to the unpacked compiler.
+
+```sh
+make compat BLOOD=/path/to/blood
+```
+
+The target prints the compiler version, ignores workspace toolchain pins for this
+run and reruns the tests without cached verdicts.
+Run on Linux with dbus-run-session installed. The example runs on a private session bus.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

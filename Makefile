@@ -39,3 +39,12 @@ example:
 # Uses the published version, with the commands of the README. Run it after a release, on Linux.
 installed:
 	./scripts/installed.sh $(BLOOD) ".Clock, .Env, .Net, .Stdio"
+
+# Exercise the selected compiler even when the workspace pins a different version.
+.PHONY: compat
+compat: export BLOOD_TOOLCHAIN := local
+compat: export BLOOD_NO_VERDICT_CACHE := 1
+compat:
+	$(BLOOD) --version
+	$(MAKE) -j1 check
+	dbus-run-session -- $(MAKE) -j1 example

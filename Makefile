@@ -5,7 +5,14 @@ FUZZ ?= 30s
 
 .PHONY: check pure lint test fuzz bus example installed
 
+check: export BLOOD_NO_VERDICT_CACHE := 1
 check: pure lint test
+
+.PHONY: test-cached
+test-cached: export BLOOD_DB = $(TEST_DB)
+test-cached:
+	@case "$$BLOOD_DB" in /*) ;; *) echo "set TEST_DB to an absolute path for this checkout" >&2; exit 2;; esac
+	$(MAKE) test
 
 # `dbus` itself has no I/O, clock, randomness or native code.
 pure:
